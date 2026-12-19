@@ -40,6 +40,7 @@ from database import (
     set_number_status,
     delete_registered_number
 )
+from html import escape as xml_escape
 from audio_messages import (
     WELCOME_PROMPTS,
     TOWER_SELECTION_PROMPTS,
@@ -50,6 +51,8 @@ from audio_messages import (
     ACCESS_DENIED_UNREGISTERED_PROMPTS,
     ACCESS_DENIED_BLOCKED_PROMPTS,
     build_tower_status_message,
+    build_menu_options_message,
+    build_tower_action_confirmation,
     VOICE_CONFIG
 )
 
@@ -111,6 +114,56 @@ def twiml_response(xml_body: str) -> Response:
     return Response(content=full_xml.strip(), media_type="application/xml")
 
 
+def get_public_base_url(request: Request) -> str:
+    """Resolve the public HTTPS base URL for Twilio <Play> audio fetching."""
+    env_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if env_base:
+        return env_base
+
+    fwd_host = request.headers.get("x-forwarded-host")
+    if fwd_host:
+        fwd_proto = request.headers.get("x-forwarded-proto", "https").split(",")[0].strip()
+        host = fwd_host.split(",")[0].strip()
+        return f"{fwd_proto}://{host}".rstrip("/")
+
+    base = str(request.base_url).rstrip("/")
+    if "onrender.com" in base or "ngrok" in base or "vercel.app" in base:
+        base = base.replace("http://", "https://", 1)
+    return base
+
+
+async def build_voice_tag(
+    request: Request,
+    text: str,
+    lang: str = "en",
+    static_filename: Optional[str] = None,
+    prefer_static: bool = False,
+) -> str:
+    """
+    Generate a single clean TwiML voice tag using Microsoft Azure Neural Voices.
+    Avoids duplicate <Play> + <Say> playback so callers hear only the neural female voice.
+    """
+    base_url = get_public_base_url(request)
+    static_audio_dir = os.path.join(os.path.dirname(__file__), "static", "audio")
+
+    if prefer_static and static_filename:
+        static_path = os.path.join(static_audio_dir, static_filename)
+        if os.path.exists(static_path) and os.path.getsize(static_path) > 0:
+            return f"<Play>{base_url}/static/audio/{static_filename}</Play>"
+
+    audio_url = await generate_speech_file(text, lang)
+    if audio_url:
+        return f"<Play>{base_url}{audio_url}</Play>"
+
+    if static_filename:
+        static_path = os.path.join(static_audio_dir, static_filename)
+        if os.path.exists(static_path) and os.path.getsize(static_path) > 0:
+            return f"<Play>{base_url}/static/audio/{static_filename}</Play>"
+
+    voice_cfg = VOICE_CONFIG.get(lang, VOICE_CONFIG["en"])
+    return f'<Say voice="{voice_cfg["voice"]}" language="{voice_cfg["language"]}">{xml_escape(text)}</Say>'
+
+
 # ══════════════════════════════════════════════════════
 # 1. TWILIO VOICE WEBHOOK ENDPOINTS (TwiML)
 # ══════════════════════════════════════════════════════
@@ -155,27 +208,39 @@ async def ivr_welcome(request: Request):
             except Exception as db_err:
                 logger.error(f"Error logging rejected call to DB: {db_err}")
 
-            # Speak Access Denied in English, Tamil, and Hindi then Hangup
+            # Speak Access Denied in neural female voices (English, Tamil, Hindi) then Hangup
             prompts = ACCESS_DENIED_BLOCKED_PROMPTS if reason == "BLOCKED" else ACCESS_DENIED_UNREGISTERED_PROMPTS
+            en_tag = await build_voice_tag(request, prompts["en"], "en")
+            ta_tag = await build_voice_tag(request, prompts["ta"], "ta")
+            hi_tag = await build_voice_tag(request, prompts["hi"], "hi")
             xml = f"""
-            <Say voice="Google.en-IN-Standard-A" language="en-IN">{prompts['en']}</Say>
-            <Say voice="Google.ta-IN-Standard-A" language="ta-IN">{prompts['ta']}</Say>
-            <Say voice="Google.hi-IN-Standard-A" language="hi-IN">{prompts['hi']}</Say>
+            {en_tag}
+            {ta_tag}
+            {hi_tag}
             <Hangup/>
             """
             return twiml_response(xml)
 
-    # Authorized Caller: Welcome and request language selection
-    xml = """
+    # Authorized Caller: Welcome in Tamil, English, and Hindi neural female voices
+    welcome_tag = await build_voice_tag(
+        request,
+        WELCOME_PROMPTS[1]["text"],
+        "en",
+        static_filename="welcome_all.mp3",
+        prefer_static=True,
+    )
+    timeout_tag = await build_voice_tag(
+        request,
+        "We did not receive any input. Let us try once more.",
+        "en",
+        static_filename="welcome_timeout.mp3",
+        prefer_static=True,
+    )
+    xml = f"""
     <Gather numDigits="1" action="/ivr/language-selected" method="POST" timeout="8">
-        <Play>https://gridtwin-toll-free.onrender.com/static/audio/welcome_all.mp3</Play>
-        <Say voice="Google.ta-IN-Standard-A" language="ta-IN">தமிழுக்கு ஒன்று அழுத்தவும்.</Say>
-        <Say voice="Google.en-IN-Standard-A" language="en-IN">For English, press 2.</Say>
-        <Say voice="Google.hi-IN-Standard-A" language="hi-IN">हिंदी के लिए तीन दबाएं।</Say>
+        {welcome_tag}
     </Gather>
-    <!-- Fallback if no digit pressed within timeout -->
-    <Play>https://gridtwin-toll-free.onrender.com/static/audio/welcome_timeout.mp3</Play>
-    <Say voice="Google.en-IN-Standard-A" language="en-IN">We did not receive any input. Let us try once more.</Say>
+    {timeout_tag}
     <Redirect>/ivr/welcome</Redirect>
     """
     return twiml_response(xml)
@@ -200,29 +265,33 @@ async def ivr_language_selected(
     else:
         lang_data = LANGUAGES.get(str(selected_digit))
         if not lang_data:
-            # Invalid language key pressed
-            xml = """
-            <Play>https://gridtwin-toll-free.onrender.com/static/audio/welcome_all.mp3</Play>
-            <Say voice="Google.en-IN-Standard-A" language="en-IN">Invalid selection. Please choose 1 for Tamil, 2 for English, or 3 for Hindi.</Say>
+            invalid_lang_tag = await build_voice_tag(
+                request,
+                "Invalid selection. Please choose 1 for Tamil, 2 for English, or 3 for Hindi.",
+                "en",
+            )
+            xml = f"""
+            {invalid_lang_tag}
             <Redirect>/ivr/welcome</Redirect>
             """
             return twiml_response(xml)
         selected_lang = lang_data["code"]
 
     prompt_text = TOWER_SELECTION_PROMPTS.get(selected_lang, TOWER_SELECTION_PROMPTS["en"])
-    voice_cfg = VOICE_CONFIG.get(selected_lang, VOICE_CONFIG["en"])
+    timeout_text = TIMEOUT_PROMPTS.get(selected_lang, TIMEOUT_PROMPTS["en"])
     audio_file = f"prompt_tower_{selected_lang}.mp3"
     timeout_file = f"timeout_{selected_lang}.mp3"
 
     logger.info(f"Language selected: {selected_lang}. Prompting for tower ID.")
 
+    prompt_tag = await build_voice_tag(request, prompt_text, selected_lang, static_filename=audio_file, prefer_static=True)
+    timeout_tag = await build_voice_tag(request, timeout_text, selected_lang, static_filename=timeout_file, prefer_static=True)
+
     xml = f"""
     <Gather numDigits="1" action="/ivr/tower-selected?lang={selected_lang}" method="POST" timeout="8">
-        <Play>https://gridtwin-toll-free.onrender.com/static/audio/{audio_file}</Play>
-        <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{prompt_text}</Say>
+        {prompt_tag}
     </Gather>
-    <Play>https://gridtwin-toll-free.onrender.com/static/audio/{timeout_file}</Play>
-    <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{TIMEOUT_PROMPTS.get(selected_lang, TIMEOUT_PROMPTS['en'])}</Say>
+    {timeout_tag}
     <Redirect>/ivr/language-selected?lang={selected_lang}</Redirect>
     """
     return twiml_response(xml)
@@ -237,18 +306,17 @@ async def ivr_tower_selected(
 ):
     """
     Step 3: Caller has entered Tower ID (1 to 5).
-    Queries GridTwin system, explains whether tower is isolated or current passing,
-    and presents follow-up menu options.
+    Queries GridTwin system, speaks live status in neural female voice,
+    and presents interactive follow-up menu (including Isolate/Restore).
     """
     selected_digit = Digits or digits
-    voice_cfg = VOICE_CONFIG.get(lang, VOICE_CONFIG["en"])
 
     if not selected_digit or selected_digit not in ["1", "2", "3", "4", "5"]:
         invalid_text = INVALID_TOWER_PROMPTS.get(lang, INVALID_TOWER_PROMPTS["en"])
         invalid_file = f"invalid_tower_{lang}.mp3"
+        invalid_tag = await build_voice_tag(request, invalid_text, lang, static_filename=invalid_file, prefer_static=True)
         xml = f"""
-        <Play>https://gridtwin-toll-free.onrender.com/static/audio/{invalid_file}</Play>
-        <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{invalid_text}</Say>
+        {invalid_tag}
         <Redirect>/ivr/language-selected?lang={lang}</Redirect>
         """
         return twiml_response(xml)
@@ -262,13 +330,13 @@ async def ivr_tower_selected(
             "tower_number": selected_digit,
             "is_isolated": False,
             "current_passing": True,
-            "current_ma": 145.0,
+            "current_ma": 145.2,
             "voltage_v": 5.0
         }
 
-    # Format multi-lingual status message
+    is_isolated = bool(tower_data.get("is_isolated"))
     status_text = build_tower_status_message(tower_data, lang=lang)
-    menu_text = MENU_OPTIONS_PROMPTS.get(lang, MENU_OPTIONS_PROMPTS["en"])
+    menu_text = build_menu_options_message(lang=lang, tower_number=selected_digit, is_isolated=is_isolated)
     goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
 
     # Log incoming call and spoken response to SQLite Database
@@ -284,7 +352,7 @@ async def ivr_tower_selected(
             call_type="TWILIO_INBOUND",
             language=lang,
             tower_id=f"T{selected_digit}",
-            tower_status="ISOLATED" if tower_data.get("is_isolated") else "ACTIVE",
+            tower_status="ISOLATED" if is_isolated else "ACTIVE",
             voltage_v=float(tower_data.get("voltage_v", 0.0)),
             current_ma=float(tower_data.get("current_ma", 0.0)),
             spoken_response=status_text,
@@ -294,23 +362,24 @@ async def ivr_tower_selected(
     except Exception as db_err:
         logger.error(f"Error logging inbound Twilio call to DB: {db_err}")
 
-    state_prefix = "isolated" if tower_data.get("is_isolated") else "active"
+    state_prefix = "isolated" if is_isolated else "active"
     status_file = f"tower_{selected_digit}_{state_prefix}_{lang}.mp3"
-    menu_file = f"menu_{lang}.mp3"
     goodbye_file = f"goodbye_{lang}.mp3"
 
-    logger.info(f"Reporting Tower {selected_digit} in {lang}: isolated={tower_data.get('is_isolated')}, current={tower_data.get('current_ma')}mA")
+    logger.info(f"Reporting Tower {selected_digit} in {lang}: isolated={is_isolated}, current={tower_data.get('current_ma')}mA")
+
+    # Dynamically synthesize live telemetry status & context-aware menu in neural female voice
+    status_tag = await build_voice_tag(request, status_text, lang, static_filename=status_file, prefer_static=False)
+    menu_tag = await build_voice_tag(request, menu_text, lang, static_filename=f"menu_{lang}.mp3", prefer_static=False)
+    goodbye_tag = await build_voice_tag(request, goodbye_text, lang, static_filename=goodbye_file, prefer_static=True)
 
     xml = f"""
-    <Play>https://gridtwin-toll-free.onrender.com/static/audio/{status_file}</Play>
-    <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{status_text}</Say>
+    {status_tag}
     <Pause length="1"/>
-    <Gather numDigits="1" action="/ivr/menu-options?lang={lang}" method="POST" timeout="10">
-        <Play>https://gridtwin-toll-free.onrender.com/static/audio/{menu_file}</Play>
-        <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{menu_text}</Say>
+    <Gather numDigits="1" action="/ivr/menu-options?lang={lang}&amp;tower={selected_digit}" method="POST" timeout="10">
+        {menu_tag}
     </Gather>
-    <Play>https://gridtwin-toll-free.onrender.com/static/audio/{goodbye_file}</Play>
-    <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{goodbye_text}</Say>
+    {goodbye_tag}
     <Hangup/>
     """
     return twiml_response(xml)
@@ -321,30 +390,83 @@ async def ivr_menu_options(
     request: Request,
     Digits: Optional[str] = Form(None),
     digits: Optional[str] = Query(None),
-    lang: str = Query("en")
+    lang: str = Query("en"),
+    tower: Optional[str] = Query(None),
 ):
     """
     Step 4: Handles post-status options:
       - 1: Check another tower
+      - 2: Isolate or Restore the currently inspected tower (2-way sync with 3D Twin & hardware)
       - 9: Change language
       - Anything else: Goodbye & Hangup
     """
     selected_digit = Digits or digits
-    voice_cfg = VOICE_CONFIG.get(lang, VOICE_CONFIG["en"])
 
     if selected_digit == "1":
         # Check another tower in current language
         return twiml_response(f'<Redirect>/ivr/language-selected?lang={lang}</Redirect>')
+
+    elif selected_digit == "2" and tower in ["1", "2", "3", "4", "5"]:
+        current_state = await gridtwin_client.get_tower_status(tower)
+        currently_isolated = bool(current_state.get("is_isolated"))
+        if currently_isolated:
+            await gridtwin_client.restore_tower(f"T{tower}", actor="ivr")
+            new_isolated = False
+        else:
+            await gridtwin_client.isolate_tower(f"T{tower}", actor="ivr")
+            new_isolated = True
+
+        confirm_text = build_tower_action_confirmation(tower, new_isolated, lang=lang)
+        menu_text = build_menu_options_message(lang=lang, tower_number=tower, is_isolated=new_isolated)
+        goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
+
+        try:
+            form_data = await request.form() if request.method == "POST" else {}
+            caller_number = form_data.get("From") or form_data.get("Caller") or request.query_params.get("From") or "+1 573 859 5176 (Direct Call)"
+            call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
+            auth = check_caller_authorization(str(caller_number))
+            caller_name = auth.get("caller_info", {}).get("display_name") if auth.get("caller_info") else "Direct Inbound"
+            log_call(
+                caller_number=str(caller_number),
+                caller_name=caller_name,
+                call_type="TWILIO_INBOUND",
+                language=lang,
+                tower_id=f"T{tower}",
+                tower_status="ISOLATED" if new_isolated else "ACTIVE",
+                voltage_v=0.0 if new_isolated else 5.0,
+                current_ma=0.0 if new_isolated else 145.2,
+                spoken_response=confirm_text,
+                call_sid=str(call_sid) if call_sid else None,
+                status="CONTROL_ACTION"
+            )
+        except Exception as db_err:
+            logger.error(f"Error logging IVR control action to DB: {db_err}")
+
+        confirm_tag = await build_voice_tag(request, confirm_text, lang)
+        menu_tag = await build_voice_tag(request, menu_text, lang)
+        goodbye_tag = await build_voice_tag(request, goodbye_text, lang, static_filename=f"goodbye_{lang}.mp3", prefer_static=True)
+        xml = f"""
+        {confirm_tag}
+        <Pause length="1"/>
+        <Gather numDigits="1" action="/ivr/menu-options?lang={lang}&amp;tower={tower}" method="POST" timeout="10">
+            {menu_tag}
+        </Gather>
+        {goodbye_tag}
+        <Hangup/>
+        """
+        return twiml_response(xml)
+
     elif selected_digit == "9":
         # Change language
         return twiml_response('<Redirect>/ivr/welcome</Redirect>')
+
     else:
         # Goodbye
         goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
         goodbye_file = f"goodbye_{lang}.mp3"
+        goodbye_tag = await build_voice_tag(request, goodbye_text, lang, static_filename=goodbye_file, prefer_static=True)
         xml = f"""
-        <Play>https://gridtwin-toll-free.onrender.com/static/audio/{goodbye_file}</Play>
-        <Say voice="{voice_cfg['voice']}" language="{voice_cfg['language']}">{goodbye_text}</Say>
+        {goodbye_tag}
         <Hangup/>
         """
         return twiml_response(xml)
@@ -359,6 +481,7 @@ async def get_system_status():
     """Return health & configuration of the toll-free service."""
     hw = await gridtwin_client.fetch_hardware_status()
     sim = await gridtwin_client.fetch_simulation_connectivity()
+    meta = gridtwin_client.get_grid_meta()
     
     return {
         "service": "gridtwin-toll-free-ivr",
@@ -369,6 +492,10 @@ async def get_system_status():
         "backend_connected": hw is not None or sim is not None,
         "hardware_online": hw.get("status") == "ONLINE" if hw else False,
         "simulation_active": sim is not None,
+        "reverse_feed_active": meta["reverse_feed_active"],
+        "bypass_active": meta["bypass_active"],
+        "sync_revision": meta["sync_revision"],
+        "last_updated_by": meta["last_updated_by"],
     }
 
 
@@ -381,20 +508,28 @@ async def get_all_towers():
 @app.post("/api/towers/{tower_id}/isolate")
 async def isolate_tower_api(tower_id: str):
     """Allows isolating a tower directly from Toll-Free, syncing live back to 3D Twin."""
-    return await gridtwin_client.isolate_tower(tower_id)
+    return await gridtwin_client.isolate_tower(tower_id, actor="api")
 
 
 @app.post("/api/towers/{tower_id}/restore")
 async def restore_tower_api(tower_id: str):
     """Allows restoring a tower directly from Toll-Free, syncing live back to 3D Twin."""
-    return await gridtwin_client.restore_tower(tower_id)
+    return await gridtwin_client.restore_tower(tower_id, actor="api")
 
 
 @app.post("/api/towers/sync")
 async def sync_towers_api(payload: dict):
-    """Allows batch synchronization of isolated towers from 3D Twin."""
+    """Allows batch synchronization of isolated towers & grid alerts from 3D Twin."""
     iso_list = payload.get("isolated_towers", [])
-    return gridtwin_client.sync_isolated_towers(iso_list)
+    reverse_feed = payload.get("reverse_feed_active")
+    bypass = payload.get("bypass_active")
+    actor = payload.get("actor", "ui")
+    return gridtwin_client.sync_isolated_towers(
+        iso_list,
+        reverse_feed_active=reverse_feed,
+        bypass_active=bypass,
+        actor=actor,
+    )
 
 
 @app.get("/api/tts/speak")
@@ -606,7 +741,26 @@ async def simulator_send_dtmf(payload: dict):
 
     return {"error": "Unknown stage"}
 
-    return {"error": "Unknown stage"}
+
+@app.post("/api/call-logs")
+async def create_call_log_api(payload: dict):
+    """Record a call log event from the Vercel webphone dashboard into the shared SQLite audit log."""
+    try:
+        row_id = log_call(
+            caller_number=str(payload.get("caller_number", "+15738595176")),
+            caller_name=payload.get("caller_name"),
+            call_type=str(payload.get("call_type", "WEB_SIMULATOR")),
+            language=payload.get("language", "en"),
+            tower_id=payload.get("tower_id"),
+            tower_status=payload.get("tower_status"),
+            voltage_v=float(payload.get("voltage_v", 0.0)),
+            current_ma=float(payload.get("current_ma", 0.0)),
+            spoken_response=payload.get("spoken_response"),
+            status=str(payload.get("status", "COMPLETED")),
+        )
+        return {"success": True, "id": row_id}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
 
 
 @app.get("/api/call-logs")

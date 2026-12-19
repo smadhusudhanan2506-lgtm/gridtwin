@@ -17,6 +17,11 @@ import {
   ChevronDown
 } from 'lucide-react';
 
+const TOLLFREE_BASE = (
+  import.meta.env.VITE_TOLLFREE_URL ||
+  'https://gridtwin-toll-free.onrender.com'
+).replace(/\/$/, '');
+
 interface RegisteredCaller {
   phoneNumber: string;
   displayName: string;
@@ -30,6 +35,7 @@ interface CallLogEntry {
   timestamp: string;
   callerNumber: string;
   callerName: string;
+  callType?: string;
   accessResult: 'AUTHORIZED' | 'UNREGISTERED' | 'BLOCKED';
   language: 'ta' | 'en' | 'hi';
   towerId?: string;
@@ -162,6 +168,7 @@ export const TollFreePanel: React.FC = () => {
     isolatedTowers = [],
     turnTowerOn,
     turnTowerOff,
+    applyIsolationLocally,
     isReverseFeedActive,
     setActiveTab,
     isUsbConnected,
@@ -174,9 +181,11 @@ export const TollFreePanel: React.FC = () => {
   const [callDuration, setCallDuration] = useState<number>(0);
   const [callStage, setCallStage] = useState<'IDLE' | 'LANGUAGE_SELECTION' | 'TOWER_SELECTION' | 'MENU_OPTIONS' | 'CALL_ENDED'>('IDLE');
   const [selectedLanguage, setSelectedLanguage] = useState<'en' | 'ta' | 'hi'>('en');
+  const [activeTowerDigit, setActiveTowerDigit] = useState<string | null>(null);
   const [displayText, setDisplayText] = useState<string>('Press the green "Call Toll-Free" button to test the IVR system.');
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [allowTts, setAllowTts] = useState<boolean>(true);
+  const [serverSyncStatus, setServerSyncStatus] = useState<'connecting' | 'online' | 'offline'>('connecting');
 
   // Caller ID & Access Control State
   const [registeredCallers, setRegisteredCallers] = useState<RegisteredCaller[]>(() => {
@@ -214,6 +223,129 @@ export const TollFreePanel: React.FC = () => {
   const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
   const callersTableContainerRef = useRef<HTMLDivElement | null>(null);
   const auditTableContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastSeenSyncRevRef = useRef<number>(0);
+
+  // Sync Registered Callers, Real Twilio Call Audit Logs & IVR Tower Actions with Live Hotline Server
+  useEffect(() => {
+    let cancelled = false;
+
+    const mapServerLogs = (rows: any[]): CallLogEntry[] =>
+      rows.map((r) => {
+        const rawStatus = String(r.status || 'COMPLETED').toUpperCase();
+        const accessResult: 'AUTHORIZED' | 'UNREGISTERED' | 'BLOCKED' =
+          rawStatus.includes('BLOCKED')
+            ? 'BLOCKED'
+            : rawStatus.includes('UNREGISTERED')
+            ? 'UNREGISTERED'
+            : 'AUTHORIZED';
+        const langRaw = String(r.language || 'en').toLowerCase();
+        const language: 'ta' | 'en' | 'hi' =
+          langRaw === 'ta' || langRaw === 'hi' ? langRaw : 'en';
+        return {
+          id: `srv_${r.id}`,
+          timestamp: String(r.timestamp || ''),
+          callerNumber: String(r.caller_number || ''),
+          callerName: String(r.caller_name || 'Caller'),
+          callType: String(r.call_type || 'TWILIO_INBOUND'),
+          accessResult,
+          language,
+          towerId: r.tower_id || undefined,
+          towerStatus: r.tower_status || undefined,
+          voltageV: Number(r.voltage_v || 0),
+          currentMa: Number(r.current_ma || 0),
+          spokenResponse: String(r.spoken_response || ''),
+        };
+      });
+
+    const syncFromServer = async (pushLocalCustoms: boolean) => {
+      try {
+        const [regRes, logsRes, towersRes] = await Promise.all([
+          fetch(`${TOLLFREE_BASE}/api/registered-numbers`),
+          fetch(`${TOLLFREE_BASE}/api/call-logs?limit=50`),
+          fetch(`${TOLLFREE_BASE}/api/towers`),
+        ]);
+        if (cancelled) return;
+
+        if (regRes.ok) {
+          const regData = await regRes.json();
+          const serverNums: RegisteredCaller[] = (regData.numbers || []).map((n: any) => ({
+            phoneNumber: String(n.phone_number),
+            displayName: String(n.display_name),
+            role: (['OPERATOR', 'GRID_ADMIN', 'FIELD_TECH', 'DISPATCHER'].includes(n.role)
+              ? n.role
+              : 'OPERATOR') as RegisteredCaller['role'],
+            status: n.status === 'BLOCKED' ? 'BLOCKED' : 'ACTIVE',
+            registeredAt: String(n.registered_at || ''),
+          }));
+
+          // Push any custom localStorage numbers missing on the server so real calls accept them
+          if (pushLocalCustoms) {
+            const normalize = (p: string) => p.replace(/[^\d]/g, '');
+            const serverDigits = new Set(serverNums.map((s) => normalize(s.phoneNumber)));
+            const missingLocal = registeredCallers.filter(
+              (c) => !serverDigits.has(normalize(c.phoneNumber))
+            );
+            for (const item of missingLocal) {
+              await fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  phone_number: item.phoneNumber,
+                  display_name: item.displayName,
+                  role: item.role,
+                  status: item.status,
+                }),
+              }).catch(() => {});
+            }
+            if (missingLocal.length > 0) {
+              setRegisteredCallers((prev) => {
+                const existing = new Set(prev.map((p) => normalize(p.phoneNumber)));
+                return [...prev, ...serverNums.filter((s) => !existing.has(normalize(s.phoneNumber)))];
+              });
+            } else if (serverNums.length > 0) {
+              setRegisteredCallers(serverNums);
+            }
+          } else if (serverNums.length > 0) {
+            setRegisteredCallers(serverNums);
+          }
+        }
+
+        if (logsRes.ok) {
+          const logsData = await logsRes.json();
+          if (Array.isArray(logsData.logs)) {
+            setCallLogs(mapServerLogs(logsData.logs));
+          }
+        }
+
+        if (towersRes.ok) {
+          const tData = await towersRes.json();
+          const first = tData['1'];
+          const rev = Number(first?.sync_revision || 0);
+          if (first?.last_updated_by === 'ivr' && rev > lastSeenSyncRevRef.current) {
+            lastSeenSyncRevRef.current = rev;
+            const nextIso = (['1', '2', '3', '4', '5'] as const)
+              .filter((n) => tData[n]?.is_isolated)
+              .map((n) => `T${n}` as 'T1' | 'T2' | 'T3' | 'T4' | 'T5');
+            applyIsolationLocally(nextIso);
+            addTranscript('alert', `[LIVE PHONE CALL SYNC] Caller updated grid isolation: ${nextIso.length ? nextIso.join(', ') : 'All Active'}`);
+          } else if (rev > lastSeenSyncRevRef.current) {
+            lastSeenSyncRevRef.current = rev;
+          }
+        }
+
+        setServerSyncStatus('online');
+      } catch {
+        if (!cancelled) setServerSyncStatus('offline');
+      }
+    };
+
+    syncFromServer(true);
+    const poll = setInterval(() => syncFromServer(false), 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(poll);
+    };
+  }, []);
 
   // Preload studio neural audio files for instant female voice playback
   useEffect(() => {
@@ -589,6 +721,7 @@ export const TollFreePanel: React.FC = () => {
   const handleHangup = () => {
     setCallActive(false);
     setCallStage('IDLE');
+    setActiveTowerDigit(null);
     setDisplayText('Call disconnected. Press "Call Toll-Free" to begin a new test.');
     setIsSpeaking(false);
     if (currentAudioRef.current) {
@@ -679,11 +812,12 @@ export const TollFreePanel: React.FC = () => {
       }
 
       const menuMsg = selectedLanguage === 'ta'
-        ? '\n\n[விருப்பங்கள்]\nமற்றொரு கோபுரத்தை அறிய 1 ஐ அழுத்தவும். மொழியை மாற்ற 9 ஐ அழுத்தவும்.'
+        ? `\n\n[விருப்பங்கள்]\nமற்றொரு கோபுரத்தை அறிய 1 ஐ அழுத்தவும். கோபுரம் ${key}-ஐ ${isIso ? 'மீண்டும் இயக்க' : 'தனிமைப்படுத்த'} 2 ஐ அழுத்தவும். மொழியை மாற்ற 9 ஐ அழுத்தவும்.`
         : selectedLanguage === 'hi'
-        ? '\n\n[विकल्प]\nदूसरे टावर के लिए 1 दबाएं। भाषा बदलने के लिए 9 दबाएं।'
-        : '\n\n[OPTIONS]\nPress 1 to check another tower. Press 9 to change language. Press any other key to hang up.';
+        ? `\n\n[विकल्प]\nदूसरे टावर के लिए 1 दबाएं। टावर ${key} को ${isIso ? 'चालू करने' : 'आइसोलेट करने'} के लिए 2 दबाएं। भाषा बदलने के लिए 9 दबाएं।`
+        : `\n\n[OPTIONS]\nPress 1 to check another tower. Press 2 to ${isIso ? 'restore' : 'isolate'} Tower ${key}. Press 9 to change language. Press any other key to hang up.`;
 
+      setActiveTowerDigit(key);
       setCallStage('MENU_OPTIONS');
       setDisplayText(`${statusMsg}${menuMsg}`);
       addTranscript('ivr', statusMsg);
@@ -716,6 +850,41 @@ export const TollFreePanel: React.FC = () => {
           : 'Please enter Tower ID from 1 to 5 to check isolation status.';
         setDisplayText(p);
         playAudioPrompt(`prompt_tower_${selectedLanguage}`, p, selectedLanguage);
+      } else if (key === '2' && activeTowerDigit && ['1', '2', '3', '4', '5'].includes(activeTowerDigit)) {
+        const towerId = `T${activeTowerDigit}` as 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+        const currentlyIso = isolatedTowers.includes(towerId);
+        if (currentlyIso) {
+          turnTowerOn(towerId);
+        } else {
+          turnTowerOff(towerId);
+        }
+        const newIso = !currentlyIso;
+        const confirmMsg = selectedLanguage === 'ta'
+          ? (newIso
+              ? `உறுதிப்படுத்தல்: கோபுரம் ${activeTowerDigit} இப்போது தனிமைப்படுத்தப்பட்டுள்ளது.`
+              : `உறுதிப்படுத்தல்: கோபுரம் ${activeTowerDigit} இப்போது மீண்டும் இயக்கப்பட்டுள்ளது.`)
+          : selectedLanguage === 'hi'
+          ? (newIso
+              ? `पुष्टिकरण: टावर ${activeTowerDigit} को आइसोलेट कर दिया गया है।`
+              : `पुष्टिकरण: टावर ${activeTowerDigit} को पुनः चालू कर दिया गया है।`)
+          : (newIso
+              ? `Confirmed: Tower ${activeTowerDigit} is now ISOLATED and synced with the 3D Digital Twin.`
+              : `Confirmed: Tower ${activeTowerDigit} has been RESTORED and synced with the 3D Digital Twin.`);
+        setDisplayText(confirmMsg);
+        addTranscript('ivr', confirmMsg);
+        fallbackToTts(confirmMsg, selectedLanguage);
+        const caller = getCallerAuthStatus(selectedCallerNumber).caller;
+        logCallEvent(
+          selectedCallerNumber,
+          caller?.displayName || 'Authorized Caller',
+          'AUTHORIZED',
+          selectedLanguage,
+          towerId,
+          newIso ? 'ISOLATED' : 'ACTIVE',
+          newIso ? 0.0 : 5.0,
+          newIso ? 0.0 : 145.2,
+          confirmMsg
+        );
       } else if (key === '9') {
         setCallStage('LANGUAGE_SELECTION');
         const p = 'Press 1 for Tamil, 2 for English, 3 for Hindi.';
@@ -735,7 +904,7 @@ export const TollFreePanel: React.FC = () => {
     }
   };
 
-  // Helper to record call logs
+  // Helper to record call logs (local + shared backend DB)
   const logCallEvent = (
     phone: string,
     name: string,
@@ -752,6 +921,7 @@ export const TollFreePanel: React.FC = () => {
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       callerNumber: phone,
       callerName: name,
+      callType: 'WEB_SIMULATOR',
       accessResult: access,
       language: lang,
       towerId,
@@ -761,9 +931,26 @@ export const TollFreePanel: React.FC = () => {
       spokenResponse: spoken
     };
     setCallLogs(prev => [entry, ...prev.slice(0, 99)]);
+
+    fetch(`${TOLLFREE_BASE}/api/call-logs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        caller_number: phone,
+        caller_name: name,
+        call_type: 'WEB_SIMULATOR',
+        language: lang,
+        tower_id: towerId,
+        tower_status: towerStatus,
+        voltage_v: voltageV,
+        current_ma: currentMa,
+        spoken_response: spoken,
+        status: access === 'AUTHORIZED' ? 'COMPLETED' : `REJECTED_${access}`
+      })
+    }).catch(() => {});
   };
 
-  // Register New Number
+  // Register New Number (synced to live Twilio/Render database)
   const handleAddCaller = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPhone.trim() || !newName.trim()) return;
@@ -777,30 +964,51 @@ export const TollFreePanel: React.FC = () => {
       registeredAt: new Date().toLocaleString()
     };
 
-    setRegisteredCallers(prev => [newEntry, ...prev]);
+    setRegisteredCallers(prev => [newEntry, ...prev.filter(c => c.phoneNumber !== formattedPhone)]);
     setSelectedCallerNumber(formattedPhone);
     setNewPhone('');
     setNewName('');
     addTranscript('system', `[ACCESS CONTROL] Registered new authorized caller: ${formattedPhone} (${newName})`);
+
+    fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone_number: formattedPhone,
+        display_name: newEntry.displayName,
+        role: newEntry.role,
+        status: 'ACTIVE'
+      })
+    }).catch(() => {});
   };
 
-  // Toggle Block / Unblock
+  // Toggle Block / Unblock (synced to live Twilio/Render database)
   const toggleBlockStatus = (phone: string) => {
+    const target = registeredCallers.find(c => c.phoneNumber === phone);
+    const nextStatus = target?.status === 'ACTIVE' ? 'BLOCKED' : 'ACTIVE';
     setRegisteredCallers(prev => prev.map(c => {
       if (c.phoneNumber === phone) {
-        const nextStatus = c.status === 'ACTIVE' ? 'BLOCKED' : 'ACTIVE';
         addTranscript('system', `[ACCESS CONTROL] Caller ${phone} is now ${nextStatus}.`);
         return { ...c, status: nextStatus };
       }
       return c;
     }));
+
+    const endpoint = nextStatus === 'BLOCKED' ? 'block' : 'unblock';
+    fetch(`${TOLLFREE_BASE}/api/registered-numbers/${encodeURIComponent(phone)}/${endpoint}`, {
+      method: 'POST'
+    }).catch(() => {});
   };
 
-  // Delete Number
+  // Delete Number (synced to live Twilio/Render database)
   const handleDeleteCaller = (phone: string) => {
     if (!confirm(`Are you sure you want to remove ${phone} from authorized callers?`)) return;
     setRegisteredCallers(prev => prev.filter(c => c.phoneNumber !== phone));
     addTranscript('system', `[ACCESS CONTROL] Removed ${phone} from authorized registry.`);
+
+    fetch(`${TOLLFREE_BASE}/api/registered-numbers/${encodeURIComponent(phone)}`, {
+      method: 'DELETE'
+    }).catch(() => {});
   };
 
   // Quick Dial Tower
@@ -883,9 +1091,23 @@ export const TollFreePanel: React.FC = () => {
               <h1 className="text-xl sm:text-2xl font-black text-white tracking-wide drop-shadow-md">
                 GRIDTWIN 24/7 Toll-Free Voice Hotline
               </h1>
-              <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/60 text-emerald-300 text-xs font-black uppercase tracking-wider shadow-sm flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span>ZERO CLOUD LIMITS</span>
+              <span className={`px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider shadow-sm flex items-center gap-1.5 border ${
+                serverSyncStatus === 'online'
+                  ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                  : serverSyncStatus === 'connecting'
+                  ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
+                  : 'bg-rose-500/20 border-rose-400/60 text-rose-300'
+              }`}>
+                <span className={`w-2 h-2 rounded-full animate-pulse ${
+                  serverSyncStatus === 'online' ? 'bg-emerald-400' : serverSyncStatus === 'connecting' ? 'bg-amber-400' : 'bg-rose-400'
+                }`} />
+                <span>
+                  {serverSyncStatus === 'online'
+                    ? 'LIVE HOTLINE SYNCED'
+                    : serverSyncStatus === 'connecting'
+                    ? 'SYNCING HOTLINE...'
+                    : 'LOCAL SIMULATOR MODE'}
+                </span>
               </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-300 font-medium">
@@ -1485,7 +1707,10 @@ export const TollFreePanel: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCallLogs([])}
+                  onClick={() => {
+                    setCallLogs([]);
+                    fetch(`${TOLLFREE_BASE}/api/call-logs/clear`, { method: 'POST' }).catch(() => {});
+                  }}
                   className="text-xs text-slate-300 hover:text-rose-400 px-3 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 transition-colors flex items-center gap-1.5 cursor-pointer border border-slate-700"
                 >
                   <Trash2 className="w-3.5 h-3.5 text-rose-400" />
@@ -1523,7 +1748,14 @@ export const TollFreePanel: React.FC = () => {
                       <tr key={log.id} className="hover:bg-slate-800/40 transition-colors">
                         <td className="p-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">{log.timestamp}</td>
                         <td className="p-3">
-                          <div className="font-mono font-bold text-amber-300">{log.callerNumber}</div>
+                          <div className="font-mono font-bold text-amber-300 flex items-center gap-1.5">
+                            <span>{log.callerNumber}</span>
+                            {log.callType === 'TWILIO_INBOUND' && (
+                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-black">
+                                REAL CALL
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[10px] text-slate-400">{log.callerName}</div>
                         </td>
                         <td className="p-3 whitespace-nowrap">

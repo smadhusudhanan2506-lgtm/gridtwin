@@ -9,7 +9,7 @@ Handles DTMF prompts, live tower status reporting (isolated/normal, current pass
 and call navigation.
 """
 
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 # Multi-lingual voice configurations for Twilio TwiML <Say>
 VOICE_CONFIG = {
@@ -118,6 +118,83 @@ ACCESS_DENIED_BLOCKED_PROMPTS = {
 }
 
 
+def build_menu_options_message(lang: str = "en", tower_number: Optional[str] = None, is_isolated: bool = False) -> str:
+    """Build follow-up menu prompt with optional live Isolate/Restore action for the selected tower."""
+    if not tower_number:
+        return MENU_OPTIONS_PROMPTS.get(lang, MENU_OPTIONS_PROMPTS["en"])
+
+    if lang == "ta":
+        action_prompt = (
+            f"கோபுரம் {tower_number}-ஐ மீண்டும் இயக்க, 2-ஐ அழுத்தவும். "
+            if is_isolated
+            else f"கோபுரம் {tower_number}-ஐ தனிமைப்படுத்த, 2-ஐ அழுத்தவும். "
+        )
+        return (
+            f"{action_prompt}"
+            "மற்றொரு கோபுரத்தின் நிலையை அறிய, 1-ஐ அழுத்தவும். "
+            "மொழியை மாற்ற, 9-ஐ அழுத்தவும். "
+            "அழைப்பை முடிக்க, பூஜ்ஜியம் அழுத்தவும் அல்லது தொடர்பை துண்டிக்கவும்."
+        )
+    elif lang == "hi":
+        action_prompt = (
+            f"टावर {tower_number} को पुनः चालू करने के लिए 2 दबाएं। "
+            if is_isolated
+            else f"टावर {tower_number} को आइसोलेट करने के लिए 2 दबाएं। "
+        )
+        return (
+            f"{action_prompt}"
+            "किसी अन्य टावर की स्थिति जानने के लिए 1 दबाएं। "
+            "भाषा बदलने के लिए 9 दबाएं। "
+            "कॉल समाप्त करने के लिए 0 दबाएं या फोन काट दें।"
+        )
+    else:
+        action_prompt = (
+            f"To restore Tower {tower_number}, press 2. "
+            if is_isolated
+            else f"To isolate Tower {tower_number}, press 2. "
+        )
+        return (
+            f"{action_prompt}"
+            "To check another tower, press 1. "
+            "To change your language, press 9. "
+            "To end this call, press 0 or hang up."
+        )
+
+
+def build_tower_action_confirmation(tower_number: str, isolated: bool, lang: str = "en") -> str:
+    """Spoken confirmation after a caller isolates or restores a tower from the phone keypad."""
+    if lang == "ta":
+        if isolated:
+            return (
+                f"உறுதிப்படுத்தல்: கோபுரம் {tower_number} இப்போது தனிமைப்படுத்தப்பட்டுள்ளது. "
+                f"மின்சாரம் துண்டிக்கப்பட்டு, 3D டிஜிட்டல் ட்வின் மற்றும் வன்பொருளுடன் இணைக்கப்பட்டுள்ளது."
+            )
+        return (
+            f"உறுதிப்படுத்தல்: கோபுரம் {tower_number} இப்போது மீண்டும் இயக்கப்பட்டுள்ளது. "
+            f"மின்சாரம் சீராக பாய்கிறது மற்றும் 3D டிஜிட்டல் ட்வின் உடன் இணைக்கப்பட்டுள்ளது."
+        )
+    elif lang == "hi":
+        if isolated:
+            return (
+                f"पुष्टिकरण: टावर {tower_number} को अब सफलतापूर्वक आइसोलेट कर दिया गया है। "
+                f"विद्युत आपूर्ति बंद कर दी गई है और डिजिटल ट्विन सिंक हो गया है।"
+            )
+        return (
+            f"पुष्टिकरण: टावर {tower_number} को अब पुनः चालू कर दिया गया है। "
+            f"विद्युत प्रवाह सामान्य है और डिजिटल ट्विन सिंक हो गया है।"
+        )
+    else:
+        if isolated:
+            return (
+                f"Confirmed: Tower {tower_number} is now ISOLATED. "
+                f"Power supply has been cut off and synced with the GridTwin 3D Digital Twin."
+            )
+        return (
+            f"Confirmed: Tower {tower_number} has been RESTORED. "
+            f"Power transmission is active and synced with the GridTwin 3D Digital Twin."
+        )
+
+
 def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> str:
     """
     Generate spoken status message in the selected language.
@@ -126,51 +203,59 @@ def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> 
     - Tower ID / Name
     - Isolated vs Normal
     - Current passing or power cut off
-    - Telemetry current (mA) if available
+    - Telemetry current (mA) and voltage (V)
+    - Reverse feed hazard warning if active
     """
     tower_num = tower_data.get("tower_number", "1")
     is_isolated = tower_data.get("is_isolated", False)
     current_passing = tower_data.get("current_passing", False)
     current_ma = tower_data.get("current_ma", 0.0)
     voltage_v = tower_data.get("voltage_v", 5.0)
+    reverse_feed = tower_data.get("reverse_feed_active", False)
 
     if lang == "ta":
         if is_isolated or not current_passing:
-            return (
+            msg = (
                 f"எச்சரிக்கை அறிக்கை: கோபுரம் {tower_num} தற்போது தனிமைப்படுத்தப்பட்டுள்ளது. "
                 f"இந்த கோபுரத்திற்கான மின் இணைப்பு துண்டிக்கப்பட்டுள்ளது. "
                 f"தற்போது இதில் மின்சாரம் பாயவில்லை. "
                 f"பாதுகாப்பு அல்லது பராமரிப்பு பணிகளுக்காக மின் இணைப்பு நிறுத்தப்பட்டுள்ளது."
             )
         else:
-            current_str = f"{int(current_ma)}" if current_ma > 0 else "இயல்பு"
-            return (
+            current_str = f"{current_ma:.1f}" if current_ma > 0 else "இயல்பு"
+            msg = (
                 f"கோபுரம் {tower_num} நேரடி நிலை அறிக்கை: "
                 f"கோபுரம் {tower_num} தனிமைப்படுத்தப்படவில்லை. "
                 f"மின் இணைப்பு சீராக இயங்குகிறது மற்றும் மின்சாரம் பாய்கிறது. "
-                f"மின்னோட்டம் {current_str} மில்லி ஆம்பியர்."
+                f"மின்னோட்டம் {current_str} மில்லி ஆம்பியர், மின் அழுத்தம் {voltage_v:.1f} வோல்ட்."
             )
+            if reverse_feed:
+                msg += " எச்சரிக்கை: ரிவர்ஸ் ஃபீட் மின்னோட்டம் கண்டறியப்பட்டுள்ளது."
+        return msg
 
     elif lang == "hi":
         if is_isolated or not current_passing:
-            return (
+            msg = (
                 f"चेतावनी रिपोर्ट: टावर {tower_num} वर्तमान में आइसोलेटेड यानी अलग कर दिया गया है। "
                 f"विद्युत आपूर्ति काट दी गई है। "
                 f"इस टावर से वर्तमान में कोई करंट प्रवाहित नहीं हो रहा है। "
                 f"रखरखाव या सुरक्षा के लिए लाइन बंद है।"
             )
         else:
-            current_str = f"{int(current_ma)}" if current_ma > 0 else "सामान्य"
-            return (
+            current_str = f"{current_ma:.1f}" if current_ma > 0 else "सामान्य"
+            msg = (
                 f"टावर {tower_num} की लाइव स्थिति रिपोर्ट: "
                 f"टावर {tower_num} आइसोलेटेड नहीं है। "
                 f"टावर सक्रिय है और इसमें सामान्य रूप से करंट पास हो रहा है। "
-                f"वर्तमान करंट {current_str} मिलीएम्पीयर है।"
+                f"वर्तमान करंट {current_str} मिलीएम्पीयर और वोल्टेज {voltage_v:.1f} वोल्ट है।"
             )
+            if reverse_feed:
+                msg += " चेतावनी: लाइन में रिवर्स फीड करंट का पता चला है।"
+        return msg
 
     else:  # Default English
         if is_isolated or not current_passing:
-            return (
+            msg = (
                 f"Status Alert for Tower {tower_num}: Tower {tower_num} is currently ISOLATED. "
                 f"Power supply is cut off. "
                 f"There is NO current passing through this tower. "
@@ -178,10 +263,13 @@ def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> 
             )
         else:
             current_str = f"{current_ma:.1f}" if current_ma > 0 else "nominal"
-            return (
+            msg = (
                 f"Status Report for Tower {tower_num}: Tower {tower_num} is NOT isolated. "
                 f"The tower is active and energized. "
                 f"Current is passing normally through the line. "
-                f"Operating current is {current_str} milliAmperes at {voltage_v} Volts."
+                f"Operating current is {current_str} milliAmperes at {voltage_v:.1f} Volts."
             )
+            if reverse_feed:
+                msg += " Alert: Reverse feed backflow current is currently detected on the corridor."
+        return msg
 

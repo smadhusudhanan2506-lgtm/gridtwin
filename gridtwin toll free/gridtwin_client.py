@@ -26,6 +26,13 @@ _FALLBACK_STATE = {
     "T5": {"is_isolated": False, "is_energized": True, "current_ma": 142.0, "voltage_v": 5.0},
 }
 
+_GRID_META = {
+    "reverse_feed_active": False,
+    "bypass_active": False,
+    "sync_revision": 0,
+    "last_updated_by": "system",
+}
+
 
 class GridTwinClient:
     """Client for retrieving tower and hardware electrical status from GridTwin."""
@@ -124,6 +131,10 @@ class GridTwinClient:
                     "current_passing": is_energized,
                     "current_ma": round(current_ma, 1),
                     "voltage_v": round(voltage_v, 2),
+                    "reverse_feed_active": _GRID_META["reverse_feed_active"],
+                    "bypass_active": _GRID_META["bypass_active"],
+                    "sync_revision": _GRID_META["sync_revision"],
+                    "last_updated_by": _GRID_META["last_updated_by"],
                     "source": "hardware",
                     "sensor_mode": "LIVE_INA219" if has_live_sensor else "CALIBRATED_MODEL",
                     "device_status": hw.get("status", "ONLINE"),
@@ -143,7 +154,7 @@ class GridTwinClient:
             is_isolated = is_sw_open or fb_isolated
             is_energized = not is_isolated
             
-            current_ma = 145.0 if is_energized else 0.0
+            current_ma = 145.2 if is_energized else 0.0
             voltage_v = 5.0 if is_energized else 0.0
 
             return {
@@ -154,13 +165,17 @@ class GridTwinClient:
                 "current_passing": is_energized,
                 "current_ma": current_ma,
                 "voltage_v": voltage_v,
+                "reverse_feed_active": _GRID_META["reverse_feed_active"],
+                "bypass_active": _GRID_META["bypass_active"],
+                "sync_revision": _GRID_META["sync_revision"],
+                "last_updated_by": _GRID_META["last_updated_by"],
                 "source": "simulation",
                 "device_status": "SIMULATED",
                 "raw_state": "ISOLATED" if is_isolated else "ENERGIZED",
             }
 
         # 3. Third priority: Graceful fallback so caller gets an immediate valid response
-        fb = _FALLBACK_STATE.get(tower_id, {"is_isolated": False, "is_energized": True, "current_ma": 140.0, "voltage_v": 5.0})
+        fb = _FALLBACK_STATE.get(tower_id, {"is_isolated": False, "is_energized": True, "current_ma": 145.2, "voltage_v": 5.0})
         return {
             "tower_number": str(tower_number),
             "tower_id": tower_id,
@@ -169,6 +184,10 @@ class GridTwinClient:
             "current_passing": fb["is_energized"],
             "current_ma": fb["current_ma"],
             "voltage_v": fb["voltage_v"],
+            "reverse_feed_active": _GRID_META["reverse_feed_active"],
+            "bypass_active": _GRID_META["bypass_active"],
+            "sync_revision": _GRID_META["sync_revision"],
+            "last_updated_by": _GRID_META["last_updated_by"],
             "source": "fallback",
             "device_status": "STANDALONE",
             "raw_state": "ISOLATED" if fb["is_isolated"] else "NORMAL",
@@ -189,7 +208,7 @@ class GridTwinClient:
             results[num] = self._evaluate_tower_state(num, hw, sim)
         return results
 
-    async def isolate_tower(self, tower_id: str) -> Dict[str, Any]:
+    async def isolate_tower(self, tower_id: str, actor: str = "api") -> Dict[str, Any]:
         """Dispatch isolation command to GridTwin backend and update state."""
         tid = tower_id.upper()
         if not tid.startswith("T"):
@@ -201,6 +220,8 @@ class GridTwinClient:
             _FALLBACK_STATE[tid]["is_energized"] = False
             _FALLBACK_STATE[tid]["current_ma"] = 0.0
             _FALLBACK_STATE[tid]["voltage_v"] = 0.0
+        _GRID_META["sync_revision"] += 1
+        _GRID_META["last_updated_by"] = actor
 
         url = f"{self.base_url}/api/v1/hardware/isolate/{tid}"
         try:
@@ -212,7 +233,7 @@ class GridTwinClient:
             logger.error(f"Error dispatching isolate to {url}: {e}")
         return {"status": "SUCCESS", "tower_id": tid, "is_isolated": True, "source": "tollfree_local"}
 
-    async def restore_tower(self, tower_id: str) -> Dict[str, Any]:
+    async def restore_tower(self, tower_id: str, actor: str = "api") -> Dict[str, Any]:
         """Dispatch restore command to GridTwin backend and update state."""
         tid = tower_id.upper()
         if not tid.startswith("T"):
@@ -222,8 +243,10 @@ class GridTwinClient:
         if tid in _FALLBACK_STATE:
             _FALLBACK_STATE[tid]["is_isolated"] = False
             _FALLBACK_STATE[tid]["is_energized"] = True
-            _FALLBACK_STATE[tid]["current_ma"] = 145.0
+            _FALLBACK_STATE[tid]["current_ma"] = 145.2
             _FALLBACK_STATE[tid]["voltage_v"] = 5.0
+        _GRID_META["sync_revision"] += 1
+        _GRID_META["last_updated_by"] = actor
 
         url = f"{self.base_url}/api/v1/hardware/restore/{tid}"
         try:
@@ -236,7 +259,13 @@ class GridTwinClient:
         return {"status": "SUCCESS", "tower_id": tid, "is_isolated": False, "source": "tollfree_local"}
 
 
-    def sync_isolated_towers(self, isolated_list: list) -> Dict[str, Any]:
+    def sync_isolated_towers(
+        self,
+        isolated_list: list,
+        reverse_feed_active: Optional[bool] = None,
+        bypass_active: Optional[bool] = None,
+        actor: str = "ui",
+    ) -> Dict[str, Any]:
         """Update in-memory state based on authoritative isolated list from 3D Twin."""
         iso_set = set(str(t).upper() for t in isolated_list)
         for tid in ["T1", "T2", "T3", "T4", "T5"]:
@@ -244,9 +273,24 @@ class GridTwinClient:
             if tid in _FALLBACK_STATE:
                 _FALLBACK_STATE[tid]["is_isolated"] = is_iso
                 _FALLBACK_STATE[tid]["is_energized"] = not is_iso
-                _FALLBACK_STATE[tid]["current_ma"] = 0.0 if is_iso else 145.0
+                _FALLBACK_STATE[tid]["current_ma"] = 0.0 if is_iso else 145.2
                 _FALLBACK_STATE[tid]["voltage_v"] = 0.0 if is_iso else 5.0
-        return {"status": "SUCCESS", "isolated_towers": list(iso_set)}
+        if reverse_feed_active is not None:
+            _GRID_META["reverse_feed_active"] = bool(reverse_feed_active)
+        if bypass_active is not None:
+            _GRID_META["bypass_active"] = bool(bypass_active)
+        _GRID_META["sync_revision"] += 1
+        _GRID_META["last_updated_by"] = actor
+        return {
+            "status": "SUCCESS",
+            "isolated_towers": sorted(list(iso_set)),
+            "reverse_feed_active": _GRID_META["reverse_feed_active"],
+            "bypass_active": _GRID_META["bypass_active"],
+            "sync_revision": _GRID_META["sync_revision"],
+        }
+
+    def get_grid_meta(self) -> Dict[str, Any]:
+        return dict(_GRID_META)
 
 
 # Global singleton instance

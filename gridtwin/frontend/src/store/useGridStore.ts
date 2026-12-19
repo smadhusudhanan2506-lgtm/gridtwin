@@ -22,7 +22,27 @@ const API_BASE = (
     : 'https://gridtwin-backend.onrender.com')
 ).replace(/\/$/, '');
 
-const TOLLFREE_BASE = 'https://gridtwin-toll-free.onrender.com';
+const TOLLFREE_BASE = (
+  import.meta.env.VITE_TOLLFREE_URL ||
+  'https://gridtwin-toll-free.onrender.com'
+).replace(/\/$/, '');
+
+function syncTollFreeState(
+  isolatedTowers: ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[],
+  reverseFeedActive: boolean,
+  bypassActive: boolean
+) {
+  fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      isolated_towers: isolatedTowers,
+      reverse_feed_active: reverseFeedActive,
+      bypass_active: bypassActive,
+      actor: 'ui',
+    }),
+  }).catch(() => {});
+}
 
 interface GridState {
   // Topology
@@ -368,6 +388,7 @@ export const useGridStore = create<GridState>((set, get) => ({
   toggleReverseFeed: () => {
     const next = !get().isReverseFeedActive;
     set({ isReverseFeedActive: next });
+    syncTollFreeState(get().isolatedTowers || [], next, get().bypassSwitchState === 'CLOSED');
     if (next) {
       get().addAlert({
         severity: 'CRITICAL',
@@ -387,6 +408,7 @@ export const useGridStore = create<GridState>((set, get) => ({
 
   setReverseFeed: (active: boolean) => {
     set({ isReverseFeedActive: active });
+    syncTollFreeState(get().isolatedTowers || [], active, get().bypassSwitchState === 'CLOSED');
   },
 
   alerts: [
@@ -602,11 +624,7 @@ export const useGridStore = create<GridState>((set, get) => ({
       headers: { 'Content-Type': 'application/json' },
       body: syncPayload,
     }).catch(() => {});
-    fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: syncPayload,
-    }).catch(() => {});
+    syncTollFreeState(nextList, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
   },
 
   turnTowerOn: (towerId: 'T1' | 'T2' | 'T3' | 'T4' | 'T5') => {
@@ -628,11 +646,7 @@ export const useGridStore = create<GridState>((set, get) => ({
     get().sendHardwareRestoreCommand(towerId);
 
     // 3. Dispatch sync to toll-free hotline
-    fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ isolated_towers: nextList }),
-    }).catch(() => {});
+    syncTollFreeState(nextList, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
   },
 
   turnTowerOff: (towerId: 'T1' | 'T2' | 'T3' | 'T4' | 'T5') => {
@@ -647,11 +661,7 @@ export const useGridStore = create<GridState>((set, get) => ({
     get().sendHardwareIsolateCommand(towerId);
 
     // 3. Dispatch sync to toll-free hotline
-    fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ isolated_towers: nextList }),
-    }).catch(() => {});
+    syncTollFreeState(nextList, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
   },
 
   turnAllTowersOn: () => {
@@ -736,6 +746,9 @@ export const useGridStore = create<GridState>((set, get) => ({
       power_factor: 0.945,
       frequency_hz: 50.01
     };
+
+    // Also sync normal restored state to Toll-Free hotline
+    syncTollFreeState([], get().isReverseFeedActive, false);
 
     set({
       isolatedTowers: [],
@@ -965,6 +978,8 @@ export const useGridStore = create<GridState>((set, get) => ({
       power_factor: 0.945,
       frequency_hz: 50.0 + (newKw > 1500 ? 0.01 : -0.02)
     };
+
+    syncTollFreeState(targetIsolatedTowers, get().isReverseFeedActive, targetBypassState === 'CLOSED');
 
     set({
       switches: updatedSwitches,

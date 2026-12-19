@@ -71,6 +71,26 @@ def init_db():
                 ON call_logs(timestamp DESC);
             """)
 
+            # Migrate legacy call_logs schema if older SQLite file exists
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(call_logs)").fetchall()
+            }
+            expected_cols = {
+                "call_sid": "TEXT",
+                "caller_name": "TEXT",
+                "language": "TEXT",
+                "tower_id": "TEXT",
+                "tower_status": "TEXT",
+                "voltage_v": "REAL DEFAULT 0.0",
+                "current_ma": "REAL DEFAULT 0.0",
+                "spoken_response": "TEXT",
+                "duration_seconds": "INTEGER DEFAULT 0",
+                "status": "TEXT DEFAULT 'COMPLETED'",
+            }
+            for col_name, col_def in expected_cols.items():
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE call_logs ADD COLUMN {col_name} {col_def};")
+
             # 2. Registered Authorized Phone Numbers Table (Whitelist & Blocklist)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS registered_numbers (
@@ -273,6 +293,7 @@ def log_call(
     status: str = "COMPLETED"
 ) -> int:
     """Insert a new call usage and response log into SQLite database."""
+    init_db()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_connection()
     try:
