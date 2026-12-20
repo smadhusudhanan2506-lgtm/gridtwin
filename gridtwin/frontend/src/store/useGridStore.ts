@@ -24,17 +24,15 @@ const API_BASE = (
 
 const TOLLFREE_BASE = (
   import.meta.env.VITE_TOLLFREE_URL ||
-  '/api/tollfree'
+  'https://gridtwin-toll-free.onrender.com'
 ).replace(/\/$/, '');
-
-const CLIENT_SYNC_ID = `ui-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
 
 function syncTollFreeState(
   isolatedTowers: ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[],
   reverseFeedActive: boolean,
   bypassActive: boolean
 ) {
-  fetch(`${TOLLFREE_BASE}/towers/sync`, {
+  fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -42,7 +40,6 @@ function syncTollFreeState(
       reverse_feed_active: reverseFeedActive,
       bypass_active: bypassActive,
       actor: 'ui',
-      source_client: CLIENT_SYNC_ID,
     }),
   }).catch(() => {});
 }
@@ -621,7 +618,7 @@ export const useGridStore = create<GridState>((set, get) => ({
     get().applyIsolationLocally(nextList);
 
     // 2-Way Simultaneous Sync to Toll-Free Hotline & Backend
-    const syncPayload = JSON.stringify({ isolated_towers: nextList, source_client: CLIENT_SYNC_ID });
+    const syncPayload = JSON.stringify({ isolated_towers: nextList });
     fetch(`${API_BASE}/api/v1/hardware/sync`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1406,8 +1403,7 @@ export const useGridStore = create<GridState>((set, get) => ({
     }
   },
 
-  handleWebSocketMessage: (type: string, rawData: any) => {
-    const data = rawData?.payload || rawData || {};
+  handleWebSocketMessage: (type: string, data: any) => {
     if (type === 'tower_isolated') {
       const tid = data.tower_id as ('T1' | 'T2' | 'T3' | 'T4' | 'T5');
       if (tid) {
@@ -1425,13 +1421,8 @@ export const useGridStore = create<GridState>((set, get) => ({
         }
       }
     } else if (type === 'towers_synced') {
-      if (data.source_client && data.source_client === CLIENT_SYNC_ID) {
-        return;
-      }
-      if (Array.isArray(data.isolated_towers)) {
-        const isoList = data.isolated_towers as ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[];
-        get().applyIsolationLocally(isoList);
-      }
+      const isoList = (data.isolated_towers || []) as ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[];
+      get().applyIsolationLocally(isoList);
     } else if (type === 'batch_command') {
       const st = (data.state || (data.action === 'ALL_OFF' ? 'OFF' : 'ON')).toUpperCase();
       if (st === 'OFF' || st === 'ALL_OFF') {

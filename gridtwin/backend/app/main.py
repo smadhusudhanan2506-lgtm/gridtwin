@@ -9,8 +9,7 @@ from typing import Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc, update, delete
-import re
+from sqlalchemy import select, func, desc, update
 
 from app.core.config import settings
 from app.db.database import get_db, init_db, async_session_factory
@@ -19,7 +18,6 @@ from app.models.models import (
     Switch, Load, SimulationSession, SimulationResult,
     Device, OutputMapping, DeviceCommand, TelemetryRecord,
     Alert, EventLog, AuditLog, AppSetting,
-    TollFreeCaller, TollFreeCallLog,
     NodeType, EdgeType, ComponentType, SwitchState, SimulationStatus,
     SimulationLevel, DeviceStatus, CommandStatus, OutputState,
     AlertSeverity, AlertStatus, utcnow
@@ -78,11 +76,6 @@ async def lifespan(app: FastAPI):
         await seed_default_data()
     except Exception as e:
         logger.warning(f"Seed data (may need PostgreSQL): {e}")
-
-    try:
-        await seed_tollfree_callers()
-    except Exception as e:
-        logger.warning(f"Toll-Free caller seed skipped: {e}")
     
     # Connect MQTT
     try:
@@ -267,41 +260,6 @@ async def seed_default_data():
         
         await session.commit()
         logger.info("Default network seeded successfully with verified GPIOs 13, 14, 25, 26, 27")
-
-
-async def seed_tollfree_callers():
-    """Ensure default authorized Toll-Free numbers exist in the database."""
-    async with async_session_factory() as session:
-        cnt = (await session.execute(select(func.count()).select_from(TollFreeCaller))).scalar() or 0
-        if cnt > 0:
-            return
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        defaults = [
-            ("+15738595176", "Official GridTwin Hotline", "SYSTEM_GATEWAY", "ACTIVE", now_str, "Twilio Direct Inbound"),
-            ("+918610086002", "Madhu (Primary Mobile)", "GRID_ADMIN", "ACTIVE", now_str, "Authorized Mobile Controller"),
-            ("+919876543210", "Madhu (Chief Grid Controller)", "GRID_ADMIN", "ACTIVE", now_str, "Authorized Primary Dispatcher"),
-            ("+919444012345", "Substation Operations Desk", "OPERATOR", "ACTIVE", now_str, "Substation 33/11kV Main Feed Control"),
-            ("+18005550199", "Field Line Inspector (T1-T5)", "FIELD_TECH", "ACTIVE", now_str, "Corridor Maintenance Personnel"),
-        ]
-        for phone, name, role, status, reg_at, notes in defaults:
-            session.add(TollFreeCaller(
-                phone_number=phone,
-                display_name=name,
-                role=role,
-                status=status,
-                registered_at=reg_at,
-                notes=notes,
-            ))
-        await session.commit()
-        logger.info("Default Toll-Free authorized callers seeded.")
-
-
-tollfree_meta = {
-    "reverse_feed_active": False,
-    "bypass_active": False,
-    "sync_revision": 0,
-    "last_updated_by": "system",
-}
 
 
 # ──────────────────────────────────────────────
@@ -1280,7 +1238,7 @@ async def send_hardware_command(req: HardwareCommandRequest):
 
 @app.post("/api/v1/hardware/isolate/{tower_id}")
 @app.post("/api/hardware/isolate/{tower_id}")
-async def isolate_tower_endpoint(tower_id: str, actor: str = Query("api")):
+async def isolate_tower_endpoint(tower_id: str):
     """
     Dedicated endpoint to ISOLATE a single tower (e.g. Tower 3 or Tower 4).
     Turns off the tower's relay output and opens simulated switch.
@@ -1291,8 +1249,6 @@ async def isolate_tower_endpoint(tower_id: str, actor: str = Query("api")):
     
     # 1. Synchronize authoritative state immediately for instant IVR telephone & 3D UI updates
     hardware_state["output_states"][tid] = "OFF"
-    tollfree_meta["sync_revision"] += 1
-    tollfree_meta["last_updated_by"] = actor
     sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
     if tid in sw_map:
         try:
@@ -1338,7 +1294,7 @@ async def isolate_tower_endpoint(tower_id: str, actor: str = Query("api")):
 
 @app.post("/api/v1/hardware/restore/{tower_id}")
 @app.post("/api/hardware/restore/{tower_id}")
-async def restore_tower_endpoint(tower_id: str, actor: str = Query("api")):
+async def restore_tower_endpoint(tower_id: str):
     """
     Dedicated endpoint to RESTORE a single tower.
     Energizes the tower's relay output and closes simulated switch.
@@ -1349,8 +1305,6 @@ async def restore_tower_endpoint(tower_id: str, actor: str = Query("api")):
     
     # 1. Synchronize authoritative state immediately for instant IVR telephone & 3D UI updates
     hardware_state["output_states"][tid] = "ON"
-    tollfree_meta["sync_revision"] += 1
-    tollfree_meta["last_updated_by"] = actor
     sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
     if tid in sw_map:
         try:
@@ -1480,8 +1434,7 @@ async def sync_hardware_state_endpoint(payload: dict):
     try:
         await ws_manager.broadcast("towers_synced", {
             "isolated_towers": iso_list,
-            "output_states": hardware_state["output_states"],
-            "source_client": payload.get("source_client"),
+            "output_states": hardware_state["output_states"]
         })
     except Exception:
         pass
@@ -1716,255 +1669,6 @@ async def update_setting(key: str, value: str = Query(...)):
             return {"key": key, "value": value}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-
-# ──────────────────────────────────────────────
-# Merged Toll-Free Hotline Persistence API
-# ──────────────────────────────────────────────
-
-def _normalize_phone(phone: str) -> str:
-    if not phone:
-        return ""
-    phone = str(phone).strip()
-    has_plus = phone.startswith("+")
-    digits = re.sub(r"[^\d]", "", phone)
-    return f"+{digits}" if has_plus else digits
-
-
-@app.get("/api/v1/tollfree/state")
-async def get_tollfree_state():
-    """Return authoritative tower output states, telemetry, and IVR sync metadata."""
-    return {
-        "status": hardware_state["status"],
-        "output_states": hardware_state["output_states"],
-        "telemetry": hardware_state["telemetry"],
-        "meta": tollfree_meta,
-    }
-
-
-@app.post("/api/v1/tollfree/sync")
-async def sync_tollfree_state(payload: dict):
-    """Synchronize isolated towers, reverse feed, and bypass state from the single Vercel app."""
-    if payload.get("reverse_feed_active") is not None:
-        tollfree_meta["reverse_feed_active"] = bool(payload["reverse_feed_active"])
-    if payload.get("bypass_active") is not None:
-        tollfree_meta["bypass_active"] = bool(payload["bypass_active"])
-    tollfree_meta["sync_revision"] += 1
-    tollfree_meta["last_updated_by"] = str(payload.get("actor", "ui"))
-    res = await sync_hardware_state_endpoint(payload)
-    return {**res, "meta": tollfree_meta}
-
-
-@app.get("/api/v1/tollfree/check-caller")
-async def check_tollfree_caller(phone: str = Query(...)):
-    """Verify whether a caller phone number is registered and active."""
-    norm = _normalize_phone(phone)
-    digits = re.sub(r"[^\d]", "", norm)
-    last_10 = digits[-10:] if len(digits) >= 10 else digits
-    if not digits:
-        return {"authorized": False, "status": "UNREGISTERED", "caller_info": None, "message": "Invalid phone number."}
-
-    try:
-        async with async_session_factory() as session:
-            result = await session.execute(select(TollFreeCaller))
-            callers = result.scalars().all()
-            matched = None
-            for c in callers:
-                c_digits = re.sub(r"[^\d]", "", c.phone_number or "")
-                if c.phone_number == norm or (last_10 and c_digits.endswith(last_10)) or c_digits == digits:
-                    matched = c
-                    break
-            if not matched:
-                return {"authorized": False, "status": "UNREGISTERED", "caller_info": None, "message": f"Caller {phone} is not registered."}
-            info = {
-                "phone_number": matched.phone_number,
-                "display_name": matched.display_name,
-                "role": matched.role,
-                "status": matched.status,
-            }
-            if matched.status == "BLOCKED":
-                return {"authorized": False, "status": "BLOCKED", "caller_info": info, "message": f"Caller {matched.display_name} is BLOCKED."}
-            return {"authorized": True, "status": "ACTIVE", "caller_info": info, "message": f"Authorized caller: {matched.display_name}."}
-    except Exception as e:
-        logger.warning(f"check_tollfree_caller DB error: {e}")
-        return {"authorized": False, "status": "DB_ERROR", "caller_info": None, "message": str(e)}
-
-
-@app.get("/api/v1/tollfree/registered-numbers")
-async def list_tollfree_callers():
-    """List all registered Toll-Free numbers."""
-    try:
-        async with async_session_factory() as session:
-            result = await session.execute(select(TollFreeCaller).order_by(TollFreeCaller.id.asc()))
-            rows = result.scalars().all()
-            return {
-                "success": True,
-                "count": len(rows),
-                "numbers": [
-                    {
-                        "id": r.id,
-                        "phone_number": r.phone_number,
-                        "display_name": r.display_name,
-                        "role": r.role,
-                        "status": r.status,
-                        "registered_at": r.registered_at,
-                        "updated_at": r.updated_at,
-                        "notes": r.notes,
-                    }
-                    for r in rows
-                ],
-            }
-    except Exception as e:
-        return {"success": False, "count": 0, "numbers": [], "error": str(e)}
-
-
-@app.post("/api/v1/tollfree/registered-numbers")
-async def register_tollfree_caller(payload: dict):
-    """Register or update an authorized caller phone number."""
-    phone = _normalize_phone(payload.get("phone_number", ""))
-    name = str(payload.get("display_name", "")).strip()
-    role = str(payload.get("role", "OPERATOR")).strip().upper()
-    status = str(payload.get("status", "ACTIVE")).strip().upper()
-    notes = str(payload.get("notes", "")).strip()
-    if not phone or not name:
-        raise HTTPException(status_code=400, detail="Phone number and display_name are required.")
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    async with async_session_factory() as session:
-        existing = (await session.execute(select(TollFreeCaller).where(TollFreeCaller.phone_number == phone))).scalar_one_or_none()
-        if existing:
-            existing.display_name = name
-            existing.role = role
-            existing.status = status
-            existing.updated_at = now_str
-            existing.notes = notes
-        else:
-            session.add(TollFreeCaller(
-                phone_number=phone,
-                display_name=name,
-                role=role,
-                status=status,
-                registered_at=now_str,
-                updated_at=now_str,
-                notes=notes,
-            ))
-        await session.commit()
-    return {"success": True, "phone_number": phone, "display_name": name, "status": status}
-
-
-@app.post("/api/v1/tollfree/registered-numbers/{phone_number}/block")
-async def block_tollfree_caller(phone_number: str):
-    return await _set_tollfree_caller_status(phone_number, "BLOCKED")
-
-
-@app.post("/api/v1/tollfree/registered-numbers/{phone_number}/unblock")
-async def unblock_tollfree_caller(phone_number: str):
-    return await _set_tollfree_caller_status(phone_number, "ACTIVE")
-
-
-async def _set_tollfree_caller_status(phone_number: str, status: str):
-    digits = re.sub(r"[^\d]", "", phone_number or "")
-    last_10 = digits[-10:] if len(digits) >= 10 else digits
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    async with async_session_factory() as session:
-        callers = (await session.execute(select(TollFreeCaller))).scalars().all()
-        updated = False
-        for c in callers:
-            c_digits = re.sub(r"[^\d]", "", c.phone_number or "")
-            if c.phone_number == _normalize_phone(phone_number) or (last_10 and c_digits.endswith(last_10)):
-                c.status = status
-                c.updated_at = now_str
-                updated = True
-        if not updated:
-            raise HTTPException(status_code=404, detail=f"Phone number {phone_number} not found.")
-        await session.commit()
-    return {"success": True, "message": f"Number {phone_number} is now {status}."}
-
-
-@app.delete("/api/v1/tollfree/registered-numbers/{phone_number}")
-async def delete_tollfree_caller(phone_number: str):
-    digits = re.sub(r"[^\d]", "", phone_number or "")
-    last_10 = digits[-10:] if len(digits) >= 10 else digits
-    async with async_session_factory() as session:
-        callers = (await session.execute(select(TollFreeCaller))).scalars().all()
-        deleted = False
-        for c in callers:
-            c_digits = re.sub(r"[^\d]", "", c.phone_number or "")
-            if c.phone_number == _normalize_phone(phone_number) or (last_10 and c_digits.endswith(last_10)):
-                await session.delete(c)
-                deleted = True
-        if not deleted:
-            raise HTTPException(status_code=404, detail=f"Phone number {phone_number} not found.")
-        await session.commit()
-    return {"success": True, "message": f"Number {phone_number} deleted."}
-
-
-@app.get("/api/v1/tollfree/call-logs")
-async def get_tollfree_call_logs(limit: int = Query(50, ge=1, le=200)):
-    """Retrieve persistent Toll-Free call audit logs."""
-    try:
-        async with async_session_factory() as session:
-            rows = (
-                await session.execute(
-                    select(TollFreeCallLog).order_by(desc(TollFreeCallLog.id)).limit(limit)
-                )
-            ).scalars().all()
-            return {
-                "success": True,
-                "count": len(rows),
-                "logs": [
-                    {
-                        "id": r.id,
-                        "timestamp": r.timestamp,
-                        "call_sid": r.call_sid,
-                        "caller_number": r.caller_number,
-                        "caller_name": r.caller_name,
-                        "call_type": r.call_type,
-                        "language": r.language,
-                        "tower_id": r.tower_id,
-                        "tower_status": r.tower_status,
-                        "voltage_v": r.voltage_v,
-                        "current_ma": r.current_ma,
-                        "spoken_response": r.spoken_response,
-                        "status": r.status,
-                    }
-                    for r in rows
-                ],
-            }
-    except Exception as e:
-        return {"success": False, "count": 0, "logs": [], "error": str(e)}
-
-
-@app.post("/api/v1/tollfree/call-logs")
-async def create_tollfree_call_log(payload: dict):
-    """Record a Toll-Free call event (real Twilio or simulator)."""
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    async with async_session_factory() as session:
-        entry = TollFreeCallLog(
-            timestamp=str(payload.get("timestamp") or now_str),
-            call_sid=payload.get("call_sid"),
-            caller_number=str(payload.get("caller_number", "+15738595176")),
-            caller_name=payload.get("caller_name"),
-            call_type=str(payload.get("call_type", "TWILIO_INBOUND")),
-            language=payload.get("language", "en"),
-            tower_id=payload.get("tower_id"),
-            tower_status=payload.get("tower_status"),
-            voltage_v=float(payload.get("voltage_v", 0.0)),
-            current_ma=float(payload.get("current_ma", 0.0)),
-            spoken_response=payload.get("spoken_response"),
-            status=str(payload.get("status", "COMPLETED")),
-        )
-        session.add(entry)
-        await session.commit()
-        return {"success": True, "id": entry.id}
-
-
-@app.post("/api/v1/tollfree/call-logs/clear")
-async def clear_tollfree_call_logs():
-    """Clear all Toll-Free call logs."""
-    async with async_session_factory() as session:
-        await session.execute(delete(TollFreeCallLog))
-        await session.commit()
-    return {"success": True, "message": "Call logs cleared."}
 
 
 # ──────────────────────────────────────────────

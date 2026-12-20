@@ -15,15 +15,15 @@ from typing import Dict, Any, Optional
 VOICE_CONFIG = {
     "ta": {
         "language": "ta-IN",
-        "voice": "Google.ta-IN-Wavenet-A",
+        "voice": "Google.ta-IN-Standard-A",
     },
     "en": {
         "language": "en-IN",
-        "voice": "Google.en-IN-Wavenet-A",
+        "voice": "Google.en-IN-Standard-A",
     },
     "hi": {
         "language": "hi-IN",
-        "voice": "Google.hi-IN-Wavenet-A",
+        "voice": "Google.hi-IN-Standard-A",
     }
 }
 
