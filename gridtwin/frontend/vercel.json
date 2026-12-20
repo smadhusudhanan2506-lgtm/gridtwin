@@ -2,6 +2,26 @@
   "framework": "vite",
   "rewrites": [
     {
+      "source": "/ivr",
+      "destination": "https://gridtwin-toll-free.onrender.com/ivr/welcome"
+    },
+    {
+      "source": "/ivr/voice",
+      "destination": "https://gridtwin-toll-free.onrender.com/ivr/welcome"
+    },
+    {
+      "source": "/ivr/incoming",
+      "destination": "https://gridtwin-toll-free.onrender.com/ivr/welcome"
+    },
+    {
+      "source": "/ivr/(.*)",
+      "destination": "https://gridtwin-toll-free.onrender.com/ivr/$1"
+    },
+    {
+      "source": "/static/(.*)",
+      "destination": "https://gridtwin-toll-free.onrender.com/static/$1"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "https://gridtwin-backend.onrender.com/api/$1"
     },
