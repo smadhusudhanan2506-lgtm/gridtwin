@@ -2,11 +2,31 @@
   "framework": "vite",
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "https://gridtwin-backend.onrender.com/api/$1"
+      "source": "/ivr/(.*)",
+      "destination": "/api/tollfree?__p=/ivr/$1"
     },
     {
-      "source": "/(.*)",
+      "source": "/api/tollfree/(.*)",
+      "destination": "/api/tollfree?__p=/api/tollfree/$1"
+    },
+    {
+      "source": "/api/v1/(.*)",
+      "destination": "https://gridtwin-backend.onrender.com/api/v1/$1"
+    },
+    {
+      "source": "/api/hardware/(.*)",
+      "destination": "https://gridtwin-backend.onrender.com/api/hardware/$1"
+    },
+    {
+      "source": "/api/switches/(.*)",
+      "destination": "https://gridtwin-backend.onrender.com/api/switches/$1"
+    },
+    {
+      "source": "/api/dashboard/(.*)",
+      "destination": "https://gridtwin-backend.onrender.com/api/dashboard/$1"
+    },
+    {
+      "source": "/((?!api/|ivr/|audio/|assets/|favicon\\.svg|icons\\.svg).*)",
       "destination": "/index.html"
     }
   ]

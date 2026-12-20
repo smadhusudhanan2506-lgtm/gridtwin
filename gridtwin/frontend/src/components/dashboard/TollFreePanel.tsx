@@ -19,7 +19,7 @@ import {
 
 const TOLLFREE_BASE = (
   import.meta.env.VITE_TOLLFREE_URL ||
-  'https://gridtwin-toll-free.onrender.com'
+  '/api/tollfree'
 ).replace(/\/$/, '');
 
 interface RegisteredCaller {
@@ -260,9 +260,9 @@ export const TollFreePanel: React.FC = () => {
     const syncFromServer = async (pushLocalCustoms: boolean) => {
       try {
         const [regRes, logsRes, towersRes] = await Promise.all([
-          fetch(`${TOLLFREE_BASE}/api/registered-numbers`),
-          fetch(`${TOLLFREE_BASE}/api/call-logs?limit=50`),
-          fetch(`${TOLLFREE_BASE}/api/towers`),
+          fetch(`${TOLLFREE_BASE}/registered-numbers`),
+          fetch(`${TOLLFREE_BASE}/call-logs?limit=50`),
+          fetch(`${TOLLFREE_BASE}/towers`),
         ]);
         if (cancelled) return;
 
@@ -286,7 +286,7 @@ export const TollFreePanel: React.FC = () => {
               (c) => !serverDigits.has(normalize(c.phoneNumber))
             );
             for (const item of missingLocal) {
-              await fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
+              await fetch(`${TOLLFREE_BASE}/registered-numbers`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -932,7 +932,7 @@ export const TollFreePanel: React.FC = () => {
     };
     setCallLogs(prev => [entry, ...prev.slice(0, 99)]);
 
-    fetch(`${TOLLFREE_BASE}/api/call-logs`, {
+    fetch(`${TOLLFREE_BASE}/call-logs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -970,7 +970,7 @@ export const TollFreePanel: React.FC = () => {
     setNewName('');
     addTranscript('system', `[ACCESS CONTROL] Registered new authorized caller: ${formattedPhone} (${newName})`);
 
-    fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
+    fetch(`${TOLLFREE_BASE}/registered-numbers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -995,7 +995,7 @@ export const TollFreePanel: React.FC = () => {
     }));
 
     const endpoint = nextStatus === 'BLOCKED' ? 'block' : 'unblock';
-    fetch(`${TOLLFREE_BASE}/api/registered-numbers/${encodeURIComponent(phone)}/${endpoint}`, {
+    fetch(`${TOLLFREE_BASE}/registered-numbers/${encodeURIComponent(phone)}/${endpoint}`, {
       method: 'POST'
     }).catch(() => {});
   };
@@ -1006,7 +1006,7 @@ export const TollFreePanel: React.FC = () => {
     setRegisteredCallers(prev => prev.filter(c => c.phoneNumber !== phone));
     addTranscript('system', `[ACCESS CONTROL] Removed ${phone} from authorized registry.`);
 
-    fetch(`${TOLLFREE_BASE}/api/registered-numbers/${encodeURIComponent(phone)}`, {
+    fetch(`${TOLLFREE_BASE}/registered-numbers/${encodeURIComponent(phone)}`, {
       method: 'DELETE'
     }).catch(() => {});
   };
@@ -1709,7 +1709,7 @@ export const TollFreePanel: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setCallLogs([]);
-                    fetch(`${TOLLFREE_BASE}/api/call-logs/clear`, { method: 'POST' }).catch(() => {});
+                    fetch(`${TOLLFREE_BASE}/call-logs/clear`, { method: 'POST' }).catch(() => {});
                   }}
                   className="text-xs text-slate-300 hover:text-rose-400 px-3 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 transition-colors flex items-center gap-1.5 cursor-pointer border border-slate-700"
                 >

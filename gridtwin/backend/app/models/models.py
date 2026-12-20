@@ -570,3 +570,36 @@ class AppSetting(Base):
     value: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class TollFreeCaller(Base):
+    """Authorized caller whitelist/blocklist for the merged Toll-Free IVR hotline."""
+    __tablename__ = "tollfree_callers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    phone_number: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(50), default="OPERATOR")
+    status: Mapped[str] = mapped_column(String(20), default="ACTIVE")
+    registered_at: Mapped[str] = mapped_column(String(40), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=True)
+
+
+class TollFreeCallLog(Base):
+    """Persistent audit log for both real Twilio calls and webphone simulator calls."""
+    __tablename__ = "tollfree_call_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    timestamp: Mapped[str] = mapped_column(String(40), nullable=False)
+    call_sid: Mapped[str] = mapped_column(String(100), nullable=True)
+    caller_number: Mapped[str] = mapped_column(String(40), nullable=False)
+    caller_name: Mapped[str] = mapped_column(String(255), nullable=True)
+    call_type: Mapped[str] = mapped_column(String(40), default="TWILIO_INBOUND")
+    language: Mapped[str] = mapped_column(String(10), default="en")
+    tower_id: Mapped[str] = mapped_column(String(20), nullable=True)
+    tower_status: Mapped[str] = mapped_column(String(30), nullable=True)
+    voltage_v: Mapped[float] = mapped_column(Float, default=0.0)
+    current_ma: Mapped[float] = mapped_column(Float, default=0.0)
+    spoken_response: Mapped[str] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(40), default="COMPLETED")

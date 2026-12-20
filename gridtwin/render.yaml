@@ -23,17 +23,3 @@ services:
       - key: MQTT_CLIENT_ID
         value: gridtwin-backend-render
 
-  - type: web
-    name: gridtwin-tollfree
-    runtime: python
-    rootDir: "gridtwin toll free"
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
-    envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
-      - key: GRIDTWIN_BACKEND_URL
-        fromService:
-          type: web
-          name: gridtwin-backend
-          property: host
