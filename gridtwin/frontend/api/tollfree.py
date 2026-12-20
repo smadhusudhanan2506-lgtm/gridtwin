@@ -6,6 +6,7 @@ and dashboard Toll-Free APIs (/api/tollfree/*) on the same Vercel origin as the 
 
 import os
 import re
+import asyncio
 import logging
 from io import BytesIO
 from html import escape as xml_escape
@@ -13,7 +14,7 @@ from urllib.parse import quote, parse_qsl, urlencode
 from typing import Optional, Dict, Any
 
 import httpx
-from fastapi import FastAPI, Request, Response, Form, Query
+from fastapi import FastAPI, Request, Response, Query
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -107,7 +108,7 @@ ACCESS_DENIED_BLOCKED = {
 _LOCAL_META = {"reverse_feed_active": False, "bypass_active": False, "sync_revision": 0, "last_updated_by": "system"}
 _LOCAL_OUTPUTS = {"T1": "ON", "T2": "ON", "T3": "ON", "T4": "ON", "T5": "ON"}
 
-fastapi_app = FastAPI(title="GRIDTWIN Merged Vercel Toll-Free IVR", version="2.0.0")
+fastapi_app = FastAPI(title="GRIDTWIN Merged Vercel Toll-Free IVR", version="2.0.0", redirect_slashes=False)
 fastapi_app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -151,7 +152,7 @@ def twiml_response(xml_body: str) -> Response:
 <Response>
 {xml_body}
 </Response>"""
-    return Response(content=full_xml.strip(), media_type="application/xml")
+    return Response(content=full_xml.strip(), media_type="text/xml; charset=utf-8")
 
 
 def get_public_base_url(request: Request) -> str:
@@ -172,7 +173,17 @@ def get_public_base_url(request: Request) -> str:
 def build_say_tag(text: str, lang: str = "en") -> str:
     """Return a carrier-native Twilio Google WaveNet Female <Say> tag (zero MP3 codec silence)."""
     cfg = VOICE_CONFIG.get(lang, VOICE_CONFIG["en"])
-    return f'<Say voice="{cfg["voice"]}" language="{cfg["language"]}">{xml_escape(text)}</Say>'
+    safe_text = (str(text or "")).strip() or "GridTwin power monitoring service ready."
+    return f'<Say voice="{cfg["voice"]}" language="{cfg["language"]}">{xml_escape(safe_text)}</Say>'
+
+
+async def safe_get_form(request: Request) -> Dict[str, Any]:
+    if request.method != "POST":
+        return {}
+    try:
+        return dict(await request.form())
+    except Exception:
+        return {}
 
 
 def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> str:
@@ -262,10 +273,10 @@ def build_action_confirmation(tower_number: str, isolated: bool, lang: str = "en
     )
 
 
-async def fetch_backend_json(method: str, path: str, timeout: float = 4.0, **kwargs) -> Optional[Dict[str, Any]]:
+async def fetch_backend_json(method: str, path: str, timeout: float = 2.5, **kwargs) -> Optional[Dict[str, Any]]:
     url = f"{BACKEND_URL}{path}"
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=2.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=1.2)) as client:
             resp = await client.request(method, url, **kwargs)
             if resp.status_code == 200:
                 return resp.json()
@@ -303,13 +314,13 @@ async def verify_caller(raw_phone: str) -> Dict[str, Any]:
 
 
 async def get_all_towers_state() -> Dict[str, Any]:
-    state = await fetch_backend_json("GET", "/api/v1/tollfree/state", timeout=3.0)
+    state = await fetch_backend_json("GET", "/api/v1/tollfree/state", timeout=2.5)
     outputs = (state or {}).get("output_states") or _LOCAL_OUTPUTS
     telemetry = (state or {}).get("telemetry") or {}
     meta = (state or {}).get("meta") or _LOCAL_META
-    has_live = telemetry.get("sensor_status") == "OK" and float(telemetry.get("bus_voltage_v", 0.0)) > 0.05
-    live_ma = float(telemetry.get("current_ma", 0.0))
-    live_v = float(telemetry.get("bus_voltage_v", 0.0))
+    live_v = float(telemetry.get("bus_voltage_v") or 0.0)
+    live_ma = float(telemetry.get("current_ma") or 0.0)
+    has_live = telemetry.get("sensor_status") == "OK" and live_v > 0.05
 
     results: Dict[str, Any] = {}
     for num, tmeta in TOWERS.items():
@@ -327,15 +338,18 @@ async def get_all_towers_state() -> Dict[str, Any]:
             "voltage_v": round(volt_v, 2),
             "reverse_feed_active": bool(meta.get("reverse_feed_active", False)),
             "bypass_active": bool(meta.get("bypass_active", False)),
-            "sync_revision": int(meta.get("sync_revision", 0)),
-            "last_updated_by": str(meta.get("last_updated_by", "system")),
+            "sync_revision": int(meta.get("sync_revision") or 0),
+            "last_updated_by": str(meta.get("last_updated_by") or "system"),
             "source": "backend" if state else "fallback",
         }
     return results
 
 
 async def record_call_log(payload: Dict[str, Any]):
-    await fetch_backend_json("POST", "/api/v1/tollfree/call-logs", timeout=1.5, json=payload)
+    try:
+        await fetch_backend_json("POST", "/api/v1/tollfree/call-logs", timeout=1.2, json=payload)
+    except Exception:
+        pass
 
 
 # ──────────────────────────────────────────────
@@ -378,56 +392,65 @@ async def stream_neural_tts(
 # 2. TWILIO VOICE WEBHOOKS (/ivr/*) ON VERCEL LINK
 # ──────────────────────────────────────────────
 
+@fastapi_app.api_route("/ivr", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/", methods=["GET", "POST"])
 @fastapi_app.api_route("/ivr/welcome", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/welcome/", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/voice", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/voice/", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/incoming", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/incoming/", methods=["GET", "POST"])
+@fastapi_app.api_route("/api/tollfree/ivr/welcome", methods=["GET", "POST"])
 async def ivr_welcome(request: Request):
-    form_data = await request.form() if request.method == "POST" else {}
-    caller_number = (
-        form_data.get("From")
-        or form_data.get("Caller")
-        or request.query_params.get("From")
-        or request.query_params.get("Caller")
-        or ""
-    )
-    call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
     base_url = get_public_base_url(request)
+    try:
+        form_data = await safe_get_form(request)
+        caller_number = (
+            form_data.get("From")
+            or form_data.get("Caller")
+            or request.query_params.get("From")
+            or request.query_params.get("Caller")
+            or ""
+        )
+        call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
 
-    if caller_number:
-        auth = await verify_caller(str(caller_number))
-        if not auth.get("authorized"):
-            reason = auth.get("status", "UNREGISTERED")
-            caller_name = (auth.get("caller_info") or {}).get("display_name") or "Unregistered Caller"
+        if caller_number:
+            auth = await verify_caller(str(caller_number))
+            if not auth.get("authorized"):
+                reason = auth.get("status", "UNREGISTERED")
+                caller_name = (auth.get("caller_info") or {}).get("display_name") or "Unregistered Caller"
+                await record_call_log({
+                    "caller_number": str(caller_number),
+                    "caller_name": caller_name,
+                    "call_type": "TWILIO_INBOUND",
+                    "spoken_response": f"ACCESS DENIED ({reason}): {auth.get('message', '')}",
+                    "call_sid": str(call_sid) if call_sid else None,
+                    "status": f"REJECTED_{reason}",
+                })
+                prompts = ACCESS_DENIED_BLOCKED if reason == "BLOCKED" else ACCESS_DENIED_UNREGISTERED
+                en_tag = build_say_tag(prompts["en"], "en")
+                ta_tag = build_say_tag(prompts["ta"], "ta")
+                hi_tag = build_say_tag(prompts["hi"], "hi")
+                return twiml_response(f"{en_tag}\n{ta_tag}\n{hi_tag}\n<Hangup/>")
+
+            caller_name = (auth.get("caller_info") or {}).get("display_name") or "Authorized Caller"
             await record_call_log({
                 "caller_number": str(caller_number),
                 "caller_name": caller_name,
                 "call_type": "TWILIO_INBOUND",
-                "spoken_response": f"ACCESS DENIED ({reason}): {auth.get('message', '')}",
+                "language": "en",
+                "spoken_response": "Connected to GridTwin Hotline — Language Selection",
                 "call_sid": str(call_sid) if call_sid else None,
-                "status": f"REJECTED_{reason}",
+                "status": "CONNECTED",
             })
-            prompts = ACCESS_DENIED_BLOCKED if reason == "BLOCKED" else ACCESS_DENIED_UNREGISTERED
-            en_tag = build_say_tag(prompts["en"], "en")
-            ta_tag = build_say_tag(prompts["ta"], "ta")
-            hi_tag = build_say_tag(prompts["hi"], "hi")
-            return twiml_response(f"{en_tag}\n{ta_tag}\n{hi_tag}\n<Hangup/>")
 
-        caller_name = (auth.get("caller_info") or {}).get("display_name") or "Authorized Caller"
-        await record_call_log({
-            "caller_number": str(caller_number),
-            "caller_name": caller_name,
-            "call_type": "TWILIO_INBOUND",
-            "language": "en",
-            "spoken_response": "Connected to GridTwin Hotline — Language Selection",
-            "call_sid": str(call_sid) if call_sid else None,
-            "status": "CONNECTED",
-        })
-
-    ta_welcome = build_say_tag(WELCOME_PROMPTS[0]["text"], "ta")
-    en_welcome = build_say_tag(WELCOME_PROMPTS[1]["text"], "en")
-    hi_welcome = build_say_tag(WELCOME_PROMPTS[2]["text"], "hi")
-    timeout_tag = build_say_tag("We did not receive any input. Let us try once more.", "en")
-    lang_action = xml_escape(f"{base_url}/ivr/language-selected")
-    welcome_url = xml_escape(f"{base_url}/ivr/welcome")
-    return twiml_response(f"""
+        ta_welcome = build_say_tag(WELCOME_PROMPTS[0]["text"], "ta")
+        en_welcome = build_say_tag(WELCOME_PROMPTS[1]["text"], "en")
+        hi_welcome = build_say_tag(WELCOME_PROMPTS[2]["text"], "hi")
+        timeout_tag = build_say_tag("We did not receive any input. Let us try once more.", "en")
+        lang_action = xml_escape(f"{base_url}/ivr/language-selected")
+        welcome_url = xml_escape(f"{base_url}/ivr/welcome")
+        return twiml_response(f"""
     <Gather numDigits="1" action="{lang_action}" method="POST" timeout="8">
         {ta_welcome}
         {en_welcome}
@@ -436,86 +459,111 @@ async def ivr_welcome(request: Request):
     {timeout_tag}
     <Redirect>{welcome_url}</Redirect>
     """)
+    except Exception as exc:
+        logger.error(f"Error in ivr_welcome: {exc}")
+        fallback_tag = build_say_tag("Welcome to GridTwin Power Distribution Monitoring System. Please press 1 for Tamil, 2 for English, or 3 for Hindi.", "en")
+        lang_action = xml_escape(f"{base_url}/ivr/language-selected")
+        return twiml_response(f"""
+    <Gather numDigits="1" action="{lang_action}" method="POST" timeout="8">
+        {fallback_tag}
+    </Gather>
+    """)
 
 
 @fastapi_app.api_route("/ivr/language-selected", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/language-selected/", methods=["GET", "POST"])
 async def ivr_language_selected(
     request: Request,
-    Digits: Optional[str] = Form(None),
     digits: Optional[str] = Query(None),
     lang: Optional[str] = Query(None),
 ):
     base_url = get_public_base_url(request)
-    selected_digit = Digits or digits
-    if not selected_digit and lang:
-        selected_lang = lang
-    else:
-        lang_data = LANGUAGES.get(str(selected_digit))
-        if not lang_data:
-            err_tag = build_say_tag("Invalid selection. Please press 1 for Tamil, 2 for English, or 3 for Hindi.", "en")
-            return twiml_response(f"{err_tag}\n<Redirect>{xml_escape(f'{base_url}/ivr/welcome')}</Redirect>")
-        selected_lang = lang_data["code"]
+    try:
+        form_data = await safe_get_form(request)
+        selected_digit = form_data.get("Digits") or digits
+        if not selected_digit and lang in ("ta", "en", "hi"):
+            selected_lang = lang
+        else:
+            lang_data = LANGUAGES.get(str(selected_digit))
+            if not lang_data:
+                err_tag = build_say_tag("Invalid selection. Please press 1 for Tamil, 2 for English, or 3 for Hindi.", "en")
+                return twiml_response(f"{err_tag}\n<Redirect>{xml_escape(f'{base_url}/ivr/welcome')}</Redirect>")
+            selected_lang = lang_data["code"]
 
-    prompt_tag = build_say_tag(TOWER_SELECTION_PROMPTS[selected_lang], selected_lang)
-    timeout_tag = build_say_tag(TIMEOUT_PROMPTS[selected_lang], selected_lang)
-    tower_action = xml_escape(f"{base_url}/ivr/tower-selected?lang={selected_lang}")
-    retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={selected_lang}")
-    return twiml_response(f"""
+        prompt_tag = build_say_tag(TOWER_SELECTION_PROMPTS[selected_lang], selected_lang)
+        timeout_tag = build_say_tag(TIMEOUT_PROMPTS[selected_lang], selected_lang)
+        tower_action = xml_escape(f"{base_url}/ivr/tower-selected?lang={selected_lang}")
+        retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={selected_lang}")
+        return twiml_response(f"""
     <Gather numDigits="1" action="{tower_action}" method="POST" timeout="8">
         {prompt_tag}
     </Gather>
     {timeout_tag}
     <Redirect>{retry_url}</Redirect>
     """)
+    except Exception as exc:
+        logger.error(f"Error in ivr_language_selected: {exc}")
+        return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/welcome")}</Redirect>')
 
 
 @fastapi_app.api_route("/ivr/tower-selected", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/tower-selected/", methods=["GET", "POST"])
 async def ivr_tower_selected(
     request: Request,
-    Digits: Optional[str] = Form(None),
     digits: Optional[str] = Query(None),
     lang: str = Query("en"),
 ):
     base_url = get_public_base_url(request)
-    selected_digit = Digits or digits
-    if not selected_digit or selected_digit not in ["1", "2", "3", "4", "5"]:
-        inv_tag = build_say_tag(INVALID_TOWER_PROMPTS.get(lang, INVALID_TOWER_PROMPTS["en"]), lang)
-        retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")
-        return twiml_response(f"{inv_tag}\n<Redirect>{retry_url}</Redirect>")
+    if lang not in ("ta", "en", "hi"):
+        lang = "en"
+    try:
+        form_data = await safe_get_form(request)
+        selected_digit = str(form_data.get("Digits") or digits or "").strip()
+        if selected_digit not in ["1", "2", "3", "4", "5"]:
+            inv_tag = build_say_tag(INVALID_TOWER_PROMPTS.get(lang, INVALID_TOWER_PROMPTS["en"]), lang)
+            retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")
+            return twiml_response(f"{inv_tag}\n<Redirect>{retry_url}</Redirect>")
 
-    towers = await get_all_towers_state()
-    tower_data = towers[selected_digit]
-    is_isolated = bool(tower_data.get("is_isolated"))
-    status_text = build_tower_status_message(tower_data, lang=lang)
-    menu_text = build_menu_options_message(lang=lang, tower_number=selected_digit, is_isolated=is_isolated)
-    goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
+        caller_number = form_data.get("From") or form_data.get("Caller") or request.query_params.get("From") or TOLL_FREE_E164
+        call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
 
-    form_data = await request.form() if request.method == "POST" else {}
-    caller_number = form_data.get("From") or form_data.get("Caller") or request.query_params.get("From") or TOLL_FREE_E164
-    call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
-    auth = await verify_caller(str(caller_number))
-    caller_name = (auth.get("caller_info") or {}).get("display_name") or "Direct Inbound"
+        towers_res, auth_res = await asyncio.gather(
+            get_all_towers_state(),
+            verify_caller(str(caller_number)),
+            return_exceptions=True,
+        )
+        if isinstance(towers_res, Exception):
+            raise towers_res
+        towers = towers_res
+        auth = auth_res if isinstance(auth_res, dict) else {}
 
-    await record_call_log({
-        "caller_number": str(caller_number),
-        "caller_name": caller_name,
-        "call_type": "TWILIO_INBOUND",
-        "language": lang,
-        "tower_id": f"T{selected_digit}",
-        "tower_status": "ISOLATED" if is_isolated else "ACTIVE",
-        "voltage_v": float(tower_data.get("voltage_v", 0.0)),
-        "current_ma": float(tower_data.get("current_ma", 0.0)),
-        "spoken_response": status_text,
-        "call_sid": str(call_sid) if call_sid else None,
-        "status": "COMPLETED",
-    })
+        tower_data = towers[selected_digit]
+        is_isolated = bool(tower_data.get("is_isolated"))
+        status_text = build_tower_status_message(tower_data, lang=lang)
+        menu_text = build_menu_options_message(lang=lang, tower_number=selected_digit, is_isolated=is_isolated)
+        goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
+        caller_name = (auth.get("caller_info") or {}).get("display_name") or "Direct Inbound"
 
-    status_tag = build_say_tag(status_text, lang)
-    menu_tag = build_say_tag(menu_text, lang)
-    goodbye_tag = build_say_tag(goodbye_text, lang)
-    menu_action = xml_escape(f"{base_url}/ivr/menu-options?lang={lang}&tower={selected_digit}")
+        await record_call_log({
+            "caller_number": str(caller_number),
+            "caller_name": caller_name,
+            "call_type": "TWILIO_INBOUND",
+            "language": lang,
+            "tower_id": f"T{selected_digit}",
+            "tower_status": "ISOLATED" if is_isolated else "ACTIVE",
+            "voltage_v": float(tower_data.get("voltage_v") or 0.0),
+            "current_ma": float(tower_data.get("current_ma") or 0.0),
+            "spoken_response": status_text,
+            "call_sid": str(call_sid) if call_sid else None,
+            "status": "COMPLETED",
+        })
 
-    return twiml_response(f"""
+        status_tag = build_say_tag(status_text, lang)
+        menu_tag = build_say_tag(menu_text, lang)
+        goodbye_tag = build_say_tag(goodbye_text, lang)
+        menu_action = xml_escape(f"{base_url}/ivr/menu-options?lang={lang}&tower={selected_digit}")
+
+        return twiml_response(f"""
     {status_tag}
     <Pause length="1"/>
     <Gather numDigits="1" action="{menu_action}" method="POST" timeout="10">
@@ -524,64 +572,80 @@ async def ivr_tower_selected(
     {goodbye_tag}
     <Hangup/>
     """)
+    except Exception as exc:
+        logger.error(f"Error in ivr_tower_selected: {exc}")
+        err_tag = build_say_tag("Unable to retrieve tower status right now. Please select a tower again.", "en")
+        retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")
+        return twiml_response(f"{err_tag}\n<Redirect>{retry_url}</Redirect>")
 
 
 @fastapi_app.api_route("/ivr/menu-options", methods=["GET", "POST"])
+@fastapi_app.api_route("/ivr/menu-options/", methods=["GET", "POST"])
 async def ivr_menu_options(
     request: Request,
-    Digits: Optional[str] = Form(None),
     digits: Optional[str] = Query(None),
     lang: str = Query("en"),
     tower: Optional[str] = Query(None),
 ):
     base_url = get_public_base_url(request)
-    selected_digit = Digits or digits
-    if selected_digit == "1":
-        return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")}</Redirect>')
+    if lang not in ("ta", "en", "hi"):
+        lang = "en"
+    try:
+        form_data = await safe_get_form(request)
+        selected_digit = str(form_data.get("Digits") or digits or "").strip()
+        if selected_digit == "1":
+            return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")}</Redirect>')
 
-    if selected_digit == "2" and tower in ["1", "2", "3", "4", "5"]:
-        towers = await get_all_towers_state()
-        currently_isolated = bool(towers[tower]["is_isolated"])
-        tid = f"T{tower}"
-        if currently_isolated:
-            _LOCAL_OUTPUTS[tid] = "ON"
-            await fetch_backend_json("POST", f"/api/v1/hardware/restore/{tid}?actor=ivr", timeout=3.0)
-            new_isolated = False
-        else:
-            _LOCAL_OUTPUTS[tid] = "OFF"
-            await fetch_backend_json("POST", f"/api/v1/hardware/isolate/{tid}?actor=ivr", timeout=3.0)
-            new_isolated = True
-        _LOCAL_META["sync_revision"] += 1
-        _LOCAL_META["last_updated_by"] = "ivr"
+        if selected_digit == "2" and tower in ["1", "2", "3", "4", "5"]:
+            caller_number = form_data.get("From") or form_data.get("Caller") or request.query_params.get("From") or TOLL_FREE_E164
+            call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
 
-        confirm_text = build_action_confirmation(tower, new_isolated, lang=lang)
-        menu_text = build_menu_options_message(lang=lang, tower_number=tower, is_isolated=new_isolated)
-        goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
+            towers_res, auth_res = await asyncio.gather(
+                get_all_towers_state(),
+                verify_caller(str(caller_number)),
+                return_exceptions=True,
+            )
+            if isinstance(towers_res, Exception):
+                raise towers_res
+            towers = towers_res
+            auth = auth_res if isinstance(auth_res, dict) else {}
 
-        form_data = await request.form() if request.method == "POST" else {}
-        caller_number = form_data.get("From") or form_data.get("Caller") or request.query_params.get("From") or TOLL_FREE_E164
-        call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
-        auth = await verify_caller(str(caller_number))
-        caller_name = (auth.get("caller_info") or {}).get("display_name") or "Direct Inbound"
-        await record_call_log({
-            "caller_number": str(caller_number),
-            "caller_name": caller_name,
-            "call_type": "TWILIO_INBOUND",
-            "language": lang,
-            "tower_id": tid,
-            "tower_status": "ISOLATED" if new_isolated else "ACTIVE",
-            "voltage_v": 0.0 if new_isolated else 5.0,
-            "current_ma": 0.0 if new_isolated else 145.2,
-            "spoken_response": confirm_text,
-            "call_sid": str(call_sid) if call_sid else None,
-            "status": "CONTROL_ACTION",
-        })
+            currently_isolated = bool(towers[tower]["is_isolated"])
+            tid = f"T{tower}"
+            if currently_isolated:
+                _LOCAL_OUTPUTS[tid] = "ON"
+                await fetch_backend_json("POST", f"/api/v1/hardware/restore/{tid}?actor=ivr", timeout=2.5)
+                new_isolated = False
+            else:
+                _LOCAL_OUTPUTS[tid] = "OFF"
+                await fetch_backend_json("POST", f"/api/v1/hardware/isolate/{tid}?actor=ivr", timeout=2.5)
+                new_isolated = True
+            _LOCAL_META["sync_revision"] += 1
+            _LOCAL_META["last_updated_by"] = "ivr"
 
-        confirm_tag = build_say_tag(confirm_text, lang)
-        menu_tag = build_say_tag(menu_text, lang)
-        goodbye_tag = build_say_tag(goodbye_text, lang)
-        menu_action = xml_escape(f"{base_url}/ivr/menu-options?lang={lang}&tower={tower}")
-        return twiml_response(f"""
+            confirm_text = build_action_confirmation(tower, new_isolated, lang=lang)
+            menu_text = build_menu_options_message(lang=lang, tower_number=tower, is_isolated=new_isolated)
+            goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
+            caller_name = (auth.get("caller_info") or {}).get("display_name") or "Direct Inbound"
+            await record_call_log({
+                "caller_number": str(caller_number),
+                "caller_name": caller_name,
+                "call_type": "TWILIO_INBOUND",
+                "language": lang,
+                "tower_id": tid,
+                "tower_status": "ISOLATED" if new_isolated else "ACTIVE",
+                "voltage_v": 0.0 if new_isolated else 5.0,
+                "current_ma": 0.0 if new_isolated else 145.2,
+                "spoken_response": confirm_text,
+                "call_sid": str(call_sid) if call_sid else None,
+                "status": "CONTROL_ACTION",
+            })
+
+            confirm_tag = build_say_tag(confirm_text, lang)
+            menu_tag = build_say_tag(menu_text, lang)
+            goodbye_tag = build_say_tag(goodbye_text, lang)
+            menu_action = xml_escape(f"{base_url}/ivr/menu-options?lang={lang}&tower={tower}")
+            return twiml_response(f"""
         {confirm_tag}
         <Pause length="1"/>
         <Gather numDigits="1" action="{menu_action}" method="POST" timeout="10">
@@ -591,12 +655,16 @@ async def ivr_menu_options(
         <Hangup/>
         """)
 
-    if selected_digit == "9":
-        return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/welcome")}</Redirect>')
+        if selected_digit == "9":
+            return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/welcome")}</Redirect>')
 
-    goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
-    goodbye_tag = build_say_tag(goodbye_text, lang)
-    return twiml_response(f"{goodbye_tag}\n<Hangup/>")
+        goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
+        goodbye_tag = build_say_tag(goodbye_text, lang)
+        return twiml_response(f"{goodbye_tag}\n<Hangup/>")
+    except Exception as exc:
+        logger.error(f"Error in ivr_menu_options: {exc}")
+        goodbye_tag = build_say_tag(GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"]), lang)
+        return twiml_response(f"{goodbye_tag}\n<Hangup/>")
 
 
 # ──────────────────────────────────────────────

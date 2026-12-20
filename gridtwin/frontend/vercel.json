@@ -2,6 +2,10 @@
   "framework": "vite",
   "rewrites": [
     {
+      "source": "/ivr",
+      "destination": "/api/tollfree?__p=/ivr/welcome"
+    },
+    {
       "source": "/ivr/(.*)",
       "destination": "/api/tollfree?__p=/ivr/$1"
     },
