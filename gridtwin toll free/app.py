@@ -187,9 +187,9 @@ async def ivr_welcome(request: Request):
 
     logger.info(f"Inbound call received at /ivr/welcome from: '{caller_number}' (CallSid: {call_sid})")
 
-    # Access Control Verification: Check if caller number is registered and active
+    # Access Control Verification: Check local SQLite DB + main backend DB fallback
     if caller_number:
-        auth = check_caller_authorization(caller_number)
+        auth = await verify_caller_with_backend(str(caller_number))
         if not auth["authorized"]:
             reason = auth["status"] # 'UNREGISTERED' or 'BLOCKED'
             caller_name = auth.get("caller_info", {}).get("display_name") if auth.get("caller_info") else "Unregistered Caller"
@@ -567,7 +567,7 @@ async def simulator_start_call(payload: Optional[dict] = None):
     caller_number = payload.get("caller_number", "+15738595176")
 
     # Access Control Verification
-    auth = check_caller_authorization(caller_number)
+    auth = await verify_caller_with_backend(str(caller_number))
     if not auth["authorized"]:
         reason = auth["status"] # 'UNREGISTERED' or 'BLOCKED'
         caller_name = auth.get("caller_info", {}).get("display_name") if auth.get("caller_info") else "Unregistered Caller"
@@ -804,10 +804,65 @@ async def clear_call_logs_api():
 # 3. REGISTERED NUMBERS & ACCESS CONTROL MANAGEMENT API
 # ══════════════════════════════════════════════════════
 
+async def verify_caller_with_backend(caller_number: str) -> dict:
+    """Verify caller in local SQLite first; if not found, check main backend DB and cache locally."""
+    auth = check_caller_authorization(caller_number)
+    if auth.get("authorized") or auth.get("status") == "BLOCKED":
+        return auth
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.5, connect=1.5)) as client:
+            resp = await client.get(
+                f"{gridtwin_client.base_url}/api/v1/tollfree/check-caller",
+                params={"phone": caller_number},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                info = data.get("caller_info")
+                if info and data.get("status") in ("ACTIVE", "BLOCKED"):
+                    add_registered_number(
+                        info.get("phone_number", caller_number),
+                        info.get("display_name", "Registered Caller"),
+                        info.get("role", "OPERATOR"),
+                        info.get("status", "ACTIVE"),
+                        info.get("notes", ""),
+                    )
+                    return data
+    except Exception as exc:
+        logger.debug(f"Backend caller fallback check skipped: {exc}")
+    return auth
+
+
+async def _mirror_to_backend(method: str, path: str, json_body: Optional[dict] = None):
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.5, connect=1.5)) as client:
+            await client.request(method, f"{gridtwin_client.base_url}{path}", json=json_body)
+    except Exception as exc:
+        logger.debug(f"Backend caller mirror notice ({method} {path}): {exc}")
+
+
 @app.get("/api/registered-numbers")
 async def get_registered_numbers_api():
-    """Retrieve list of all authorized telephone numbers (whitelist & blocklist)."""
+    """Retrieve list of all authorized telephone numbers (merged with main backend DB)."""
     numbers = get_registered_numbers()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.5, connect=1.5)) as client:
+            resp = await client.get(f"{gridtwin_client.base_url}/api/v1/tollfree/registered-numbers")
+            if resp.status_code == 200:
+                b_nums = resp.json().get("numbers") or []
+                local_norm = {n["phone_number"].lstrip("+") for n in numbers}
+                for item in b_nums:
+                    p = str(item.get("phone_number", "")).strip()
+                    if p and p.lstrip("+") not in local_norm:
+                        add_registered_number(
+                            p,
+                            item.get("display_name", "Caller"),
+                            item.get("role", "OPERATOR"),
+                            item.get("status", "ACTIVE"),
+                            item.get("notes", ""),
+                        )
+                numbers = get_registered_numbers()
+    except Exception:
+        pass
     return {
         "success": True,
         "count": len(numbers),
@@ -831,6 +886,13 @@ async def add_registered_number_api(payload: dict):
         return JSONResponse(status_code=400, content={"success": False, "error": "Phone number and Display Name are required."})
 
     res = add_registered_number(phone, name, role, status, notes)
+    await _mirror_to_backend("POST", "/api/v1/tollfree/registered-numbers", {
+        "phone_number": phone,
+        "display_name": name,
+        "role": role,
+        "status": status,
+        "notes": notes,
+    })
     return res
 
 
@@ -838,6 +900,7 @@ async def add_registered_number_api(payload: dict):
 async def block_registered_number_api(phone_number: str):
     """Block an authorized phone number so their calls are rejected."""
     success = set_number_status(phone_number, "BLOCKED")
+    await _mirror_to_backend("POST", f"/api/v1/tollfree/registered-numbers/{phone_number}/block")
     if success:
         return {"success": True, "message": f"Number {phone_number} is now BLOCKED."}
     return JSONResponse(status_code=404, content={"success": False, "error": f"Phone number {phone_number} not found."})
@@ -847,6 +910,7 @@ async def block_registered_number_api(phone_number: str):
 async def unblock_registered_number_api(phone_number: str):
     """Unblock a registered phone number restoring call reception."""
     success = set_number_status(phone_number, "ACTIVE")
+    await _mirror_to_backend("POST", f"/api/v1/tollfree/registered-numbers/{phone_number}/unblock")
     if success:
         return {"success": True, "message": f"Number {phone_number} is now UNBLOCKED (ACTIVE)."}
     return JSONResponse(status_code=404, content={"success": False, "error": f"Phone number {phone_number} not found."})
@@ -856,6 +920,7 @@ async def unblock_registered_number_api(phone_number: str):
 async def delete_registered_number_api(phone_number: str):
     """Delete a phone number from the access registry."""
     success = delete_registered_number(phone_number)
+    await _mirror_to_backend("DELETE", f"/api/v1/tollfree/registered-numbers/{phone_number}")
     if success:
         return {"success": True, "message": f"Number {phone_number} deleted from registry."}
     return JSONResponse(status_code=404, content={"success": False, "error": f"Phone number {phone_number} not found."})

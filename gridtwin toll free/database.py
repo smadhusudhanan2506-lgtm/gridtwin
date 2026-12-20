@@ -151,21 +151,33 @@ def check_caller_authorization(raw_phone: str) -> Dict[str, Any]:
 
     # Extract last 10 digits for flexible national/international match
     digits_only = re.sub(r"[^\d]", "", norm)
-    last_10 = digits_only[-10:] if len(digits_only) >= 10 else digits_only
+    if not digits_only:
+        return {
+            "authorized": False,
+            "status": "UNREGISTERED",
+            "caller_info": None,
+            "message": "Empty or invalid phone number format."
+        }
+    last_10 = digits_only[-10:] if len(digits_only) >= 10 else ""
 
     conn = get_connection()
     try:
-        # Match exact normalized phone or suffix match
-        cursor = conn.execute("""
+        rows = conn.execute("""
             SELECT id, phone_number, display_name, role, status, registered_at, notes
             FROM registered_numbers
-            WHERE phone_number = ? 
-               OR phone_number LIKE ?
-               OR phone_number = ?
-            LIMIT 1
-        """, (norm, f"%{last_10}", f"+{digits_only}"))
-        
-        row = cursor.fetchone()
+            ORDER BY id ASC
+        """).fetchall()
+
+        row = None
+        for r in rows:
+            r_digits = re.sub(r"[^\d]", "", r["phone_number"] or "")
+            if (
+                r["phone_number"] == norm
+                or r_digits == digits_only
+                or (last_10 and len(r_digits) >= 10 and r_digits.endswith(last_10))
+            ):
+                row = r
+                break
         if not row:
             return {
                 "authorized": False,
@@ -243,18 +255,26 @@ def set_number_status(phone_number: str, status: str) -> bool:
     init_db()
     norm = normalize_phone_number(phone_number)
     digits_only = re.sub(r"[^\d]", "", norm)
-    last_10 = digits_only[-10:] if len(digits_only) >= 10 else digits_only
+    last_10 = digits_only[-10:] if len(digits_only) >= 10 else ""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_connection()
     try:
+        rows = conn.execute("SELECT id, phone_number FROM registered_numbers").fetchall()
+        matched_ids = []
+        for r in rows:
+            r_digits = re.sub(r"[^\d]", "", r["phone_number"] or "")
+            if r["phone_number"] == norm or (digits_only and r_digits == digits_only) or (last_10 and len(r_digits) >= 10 and r_digits.endswith(last_10)):
+                matched_ids.append(r["id"])
+        if not matched_ids:
+            return False
         with conn:
-            cursor = conn.execute("""
-                UPDATE registered_numbers
-                SET status = ?, updated_at = ?
-                WHERE phone_number = ? OR phone_number LIKE ?
-            """, (status.strip().upper(), now_str, norm, f"%{last_10}"))
-            return cursor.rowcount > 0
+            for row_id in matched_ids:
+                conn.execute(
+                    "UPDATE registered_numbers SET status = ?, updated_at = ? WHERE id = ?",
+                    (status.strip().upper(), now_str, row_id),
+                )
+        return True
     finally:
         conn.close()
 
@@ -264,16 +284,22 @@ def delete_registered_number(phone_number: str) -> bool:
     init_db()
     norm = normalize_phone_number(phone_number)
     digits_only = re.sub(r"[^\d]", "", norm)
-    last_10 = digits_only[-10:] if len(digits_only) >= 10 else digits_only
+    last_10 = digits_only[-10:] if len(digits_only) >= 10 else ""
 
     conn = get_connection()
     try:
+        rows = conn.execute("SELECT id, phone_number FROM registered_numbers").fetchall()
+        matched_ids = []
+        for r in rows:
+            r_digits = re.sub(r"[^\d]", "", r["phone_number"] or "")
+            if r["phone_number"] == norm or (digits_only and r_digits == digits_only) or (last_10 and len(r_digits) >= 10 and r_digits.endswith(last_10)):
+                matched_ids.append(r["id"])
+        if not matched_ids:
+            return False
         with conn:
-            cursor = conn.execute("""
-                DELETE FROM registered_numbers
-                WHERE phone_number = ? OR phone_number LIKE ?
-            """, (norm, f"%{last_10}"))
-            return cursor.rowcount > 0
+            for row_id in matched_ids:
+                conn.execute("DELETE FROM registered_numbers WHERE id = ?", (row_id,))
+        return True
     finally:
         conn.close()
 

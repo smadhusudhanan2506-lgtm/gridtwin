@@ -36,6 +36,92 @@ export function App() {
     // Initial hardware state sync
     fetchHardwareStatus();
 
+    // Sync any registered Toll-Free caller numbers saved in localStorage on every web reload
+    const TOLLFREE_URL = (
+      import.meta.env.VITE_TOLLFREE_URL ||
+      'https://gridtwin-toll-free.onrender.com'
+    ).replace(/\/$/, '');
+    const BACKEND_API = BACKEND_URL || 'https://gridtwin-backend.onrender.com';
+
+    const syncRegisteredCallersOnReload = async () => {
+      try {
+        const raw = localStorage.getItem('gridtwin_registered_callers');
+        const deletedRaw = localStorage.getItem('gridtwin_deleted_callers');
+        const deletedDigits = new Set<string>(
+          deletedRaw ? JSON.parse(deletedRaw).map((p: string) => String(p).replace(/[^\d]/g, '')) : []
+        );
+        const localCallers: Array<{
+          phoneNumber: string;
+          displayName: string;
+          role: string;
+          status: string;
+          registeredAt?: string;
+        }> = raw ? JSON.parse(raw) : [];
+
+        const normalize = (p: string) => String(p || '').replace(/[^\d]/g, '');
+
+        const [tfRes, beRes] = await Promise.all([
+          fetch(`${TOLLFREE_URL}/api/registered-numbers`).catch(() => null),
+          fetch(`${BACKEND_API}/api/v1/tollfree/registered-numbers`).catch(() => null),
+        ]);
+
+        const tfNums: any[] = tfRes && tfRes.ok ? ((await tfRes.json()).numbers || []) : [];
+        const beNums: any[] = beRes && beRes.ok ? ((await beRes.json()).numbers || []) : [];
+        const tfDigits = new Set(tfNums.map((n) => normalize(n.phone_number)));
+        const beDigits = new Set(beNums.map((n) => normalize(n.phone_number)));
+
+        // Push every local registered number missing on either DB (and preserve BLOCKED/ACTIVE status)
+        for (const c of localCallers) {
+          const d = normalize(c.phoneNumber);
+          if (!d || deletedDigits.has(d)) continue;
+          const payload = JSON.stringify({
+            phone_number: c.phoneNumber,
+            display_name: c.displayName,
+            role: c.role || 'OPERATOR',
+            status: c.status || 'ACTIVE',
+          });
+          if (!tfDigits.has(d)) {
+            fetch(`${TOLLFREE_URL}/api/registered-numbers`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: payload,
+            }).catch(() => {});
+          }
+          if (!beDigits.has(d)) {
+            fetch(`${BACKEND_API}/api/v1/tollfree/registered-numbers`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: payload,
+            }).catch(() => {});
+          }
+        }
+
+        // Merge server numbers back into localStorage so DB additions survive reloads too
+        const merged = [...localCallers];
+        const localDigits = new Set(merged.map((m) => normalize(m.phoneNumber)));
+        for (const srv of [...tfNums, ...beNums]) {
+          const d = normalize(srv.phone_number);
+          if (!d || deletedDigits.has(d) || localDigits.has(d)) continue;
+          localDigits.add(d);
+          merged.push({
+            phoneNumber: String(srv.phone_number),
+            displayName: String(srv.display_name || 'Operator'),
+            role: String(srv.role || 'OPERATOR'),
+            status: srv.status === 'BLOCKED' ? 'BLOCKED' : 'ACTIVE',
+            registeredAt: String(srv.registered_at || ''),
+          });
+        }
+        if (merged.length > 0) {
+          localStorage.setItem('gridtwin_registered_callers', JSON.stringify(merged));
+        }
+      } catch {
+        // Silent retry handled below
+      }
+    };
+
+    syncRegisteredCallersOnReload();
+    const regRetryTimer = setTimeout(syncRegisteredCallersOnReload, 4000);
+
     const checkBackend = async () => {
       try {
         await fetchHardwareStatus();
@@ -103,6 +189,7 @@ export function App() {
     return () => {
       isSubscribed = false;
       clearInterval(interval);
+      clearTimeout(regRetryTimer);
       if (wsReconnectTimeout) clearTimeout(wsReconnectTimeout);
       if (ws) ws.close();
     };

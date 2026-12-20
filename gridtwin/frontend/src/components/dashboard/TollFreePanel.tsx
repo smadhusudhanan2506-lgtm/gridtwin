@@ -22,6 +22,12 @@ const TOLLFREE_BASE = (
   'https://gridtwin-toll-free.onrender.com'
 ).replace(/\/$/, '');
 
+const BACKEND_TOLLFREE_BASE = (
+  import.meta.env.VITE_BACKEND_URL ||
+  import.meta.env.VITE_API_BASE_URL ||
+  'https://gridtwin-backend.onrender.com'
+).replace(/\/$/, '') + '/api/v1/tollfree';
+
 interface RegisteredCaller {
   phoneNumber: string;
   displayName: string;
@@ -278,35 +284,62 @@ export const TollFreePanel: React.FC = () => {
             registeredAt: String(n.registered_at || ''),
           }));
 
-          // Push any custom localStorage numbers missing on the server so real calls accept them
+          // Push any custom localStorage numbers missing on the server & merge cleanly
           if (pushLocalCustoms) {
             const normalize = (p: string) => p.replace(/[^\d]/g, '');
+            const deletedRaw = localStorage.getItem('gridtwin_deleted_callers');
+            const deletedDigits = new Set<string>(
+              deletedRaw ? JSON.parse(deletedRaw).map((p: string) => normalize(p)) : []
+            );
             const serverDigits = new Set(serverNums.map((s) => normalize(s.phoneNumber)));
             const missingLocal = registeredCallers.filter(
-              (c) => !serverDigits.has(normalize(c.phoneNumber))
+              (c) => !serverDigits.has(normalize(c.phoneNumber)) && !deletedDigits.has(normalize(c.phoneNumber))
             );
             for (const item of missingLocal) {
-              await fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  phone_number: item.phoneNumber,
-                  display_name: item.displayName,
-                  role: item.role,
-                  status: item.status,
-                }),
-              }).catch(() => {});
-            }
-            if (missingLocal.length > 0) {
-              setRegisteredCallers((prev) => {
-                const existing = new Set(prev.map((p) => normalize(p.phoneNumber)));
-                return [...prev, ...serverNums.filter((s) => !existing.has(normalize(s.phoneNumber)))];
+              const payload = JSON.stringify({
+                phone_number: item.phoneNumber,
+                display_name: item.displayName,
+                role: item.role,
+                status: item.status,
               });
-            } else if (serverNums.length > 0) {
-              setRegisteredCallers(serverNums);
+              await Promise.all([
+                fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: payload,
+                }).catch(() => {}),
+                fetch(`${BACKEND_TOLLFREE_BASE}/registered-numbers`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: payload,
+                }).catch(() => {}),
+              ]);
             }
+            setRegisteredCallers((prev) => {
+              const merged = [...prev.filter((p) => !deletedDigits.has(normalize(p.phoneNumber)))];
+              const existing = new Set(merged.map((p) => normalize(p.phoneNumber)));
+              for (const s of serverNums) {
+                const sd = normalize(s.phoneNumber);
+                if (!existing.has(sd) && !deletedDigits.has(sd)) {
+                  existing.add(sd);
+                  merged.push(s);
+                }
+              }
+              return merged;
+            });
           } else if (serverNums.length > 0) {
-            setRegisteredCallers(serverNums);
+            const normalize = (p: string) => p.replace(/[^\d]/g, '');
+            setRegisteredCallers((prev) => {
+              const serverMap = new Map(serverNums.map((s) => [normalize(s.phoneNumber), s]));
+              const merged = prev.map((p) => serverMap.get(normalize(p.phoneNumber)) || p);
+              const existing = new Set(merged.map((p) => normalize(p.phoneNumber)));
+              for (const s of serverNums) {
+                if (!existing.has(normalize(s.phoneNumber))) {
+                  merged.push(s);
+                }
+              }
+              return merged;
+            });
           }
         }
 
@@ -950,12 +983,14 @@ export const TollFreePanel: React.FC = () => {
     }).catch(() => {});
   };
 
-  // Register New Number (synced to live Twilio/Render database)
+  // Register New Number (synced to both live databases + localStorage)
   const handleAddCaller = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPhone.trim() || !newName.trim()) return;
 
-    const formattedPhone = newPhone.trim().startsWith('+') ? newPhone.trim() : `+${newPhone.trim()}`;
+    const cleanedDigits = newPhone.trim().replace(/[^\d]/g, '');
+    if (!cleanedDigits) return;
+    const formattedPhone = `+${cleanedDigits}`;
     const newEntry: RegisteredCaller = {
       phoneNumber: formattedPhone,
       displayName: newName.trim(),
@@ -964,25 +999,39 @@ export const TollFreePanel: React.FC = () => {
       registeredAt: new Date().toLocaleString()
     };
 
-    setRegisteredCallers(prev => [newEntry, ...prev.filter(c => c.phoneNumber !== formattedPhone)]);
+    try {
+      const delRaw = localStorage.getItem('gridtwin_deleted_callers');
+      if (delRaw) {
+        const filteredDel = JSON.parse(delRaw).filter((p: string) => p.replace(/[^\d]/g, '') !== cleanedDigits);
+        localStorage.setItem('gridtwin_deleted_callers', JSON.stringify(filteredDel));
+      }
+    } catch {}
+
+    setRegisteredCallers(prev => [newEntry, ...prev.filter(c => c.phoneNumber.replace(/[^\d]/g, '') !== cleanedDigits)]);
     setSelectedCallerNumber(formattedPhone);
     setNewPhone('');
     setNewName('');
     addTranscript('system', `[ACCESS CONTROL] Registered new authorized caller: ${formattedPhone} (${newName})`);
 
+    const body = JSON.stringify({
+      phone_number: formattedPhone,
+      display_name: newEntry.displayName,
+      role: newEntry.role,
+      status: 'ACTIVE'
+    });
     fetch(`${TOLLFREE_BASE}/api/registered-numbers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        phone_number: formattedPhone,
-        display_name: newEntry.displayName,
-        role: newEntry.role,
-        status: 'ACTIVE'
-      })
+      body,
+    }).catch(() => {});
+    fetch(`${BACKEND_TOLLFREE_BASE}/registered-numbers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
     }).catch(() => {});
   };
 
-  // Toggle Block / Unblock (synced to live Twilio/Render database)
+  // Toggle Block / Unblock (synced to both databases)
   const toggleBlockStatus = (phone: string) => {
     const target = registeredCallers.find(c => c.phoneNumber === phone);
     const nextStatus = target?.status === 'ACTIVE' ? 'BLOCKED' : 'ACTIVE';
@@ -998,15 +1047,29 @@ export const TollFreePanel: React.FC = () => {
     fetch(`${TOLLFREE_BASE}/api/registered-numbers/${encodeURIComponent(phone)}/${endpoint}`, {
       method: 'POST'
     }).catch(() => {});
+    fetch(`${BACKEND_TOLLFREE_BASE}/registered-numbers/${encodeURIComponent(phone)}/${endpoint}`, {
+      method: 'POST'
+    }).catch(() => {});
   };
 
-  // Delete Number (synced to live Twilio/Render database)
+  // Delete Number (synced to both databases)
   const handleDeleteCaller = (phone: string) => {
     if (!confirm(`Are you sure you want to remove ${phone} from authorized callers?`)) return;
+    const digits = phone.replace(/[^\d]/g, '');
+    try {
+      const delRaw = localStorage.getItem('gridtwin_deleted_callers');
+      const delList: string[] = delRaw ? JSON.parse(delRaw) : [];
+      if (!delList.includes(digits)) {
+        localStorage.setItem('gridtwin_deleted_callers', JSON.stringify([...delList, digits]));
+      }
+    } catch {}
     setRegisteredCallers(prev => prev.filter(c => c.phoneNumber !== phone));
     addTranscript('system', `[ACCESS CONTROL] Removed ${phone} from authorized registry.`);
 
     fetch(`${TOLLFREE_BASE}/api/registered-numbers/${encodeURIComponent(phone)}`, {
+      method: 'DELETE'
+    }).catch(() => {});
+    fetch(`${BACKEND_TOLLFREE_BASE}/registered-numbers/${encodeURIComponent(phone)}`, {
       method: 'DELETE'
     }).catch(() => {});
   };

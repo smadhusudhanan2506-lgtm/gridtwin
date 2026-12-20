@@ -1,4 +1,5 @@
 """GRIDTWIN Backend - Main FastAPI Application"""
+import re
 import uuid
 import asyncio
 import logging
@@ -9,7 +10,7 @@ from typing import Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc, update
+from sqlalchemy import select, func, desc, update, delete
 
 from app.core.config import settings
 from app.db.database import get_db, init_db, async_session_factory
@@ -17,7 +18,7 @@ from app.models.models import (
     Project, NetworkVersion, Node, Edge, Component, ComponentParameter,
     Switch, Load, SimulationSession, SimulationResult,
     Device, OutputMapping, DeviceCommand, TelemetryRecord,
-    Alert, EventLog, AuditLog, AppSetting,
+    Alert, EventLog, AuditLog, AppSetting, TollFreeCaller,
     NodeType, EdgeType, ComponentType, SwitchState, SimulationStatus,
     SimulationLevel, DeviceStatus, CommandStatus, OutputState,
     AlertSeverity, AlertStatus, utcnow
@@ -123,8 +124,31 @@ app.add_middleware(
 # ──────────────────────────────────────────────
 
 async def seed_default_data():
-    """Seed the database with the default five-section network."""
+    """Seed the database with the default five-section network and default Toll-Free callers."""
     async with async_session_factory() as session:
+        # Ensure default tollfree callers are seeded if empty
+        try:
+            tf_count = (await session.execute(select(func.count()).select_from(TollFreeCaller))).scalar() or 0
+            if tf_count == 0:
+                now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                for phone, name, role, notes in [
+                    ("+15738595176", "Official GridTwin Hotline", "SYSTEM_GATEWAY", "Twilio Toll-Free Direct Inbound"),
+                    ("+919876543210", "Madhu (Chief Grid Controller)", "GRID_ADMIN", "Authorized Primary Dispatcher"),
+                    ("+919444012345", "Substation Operations Desk", "OPERATOR", "Substation 33/11kV Main Feed Control"),
+                    ("+18005550199", "Field Line Inspector (T1-T5)", "FIELD_TECH", "Corridor Maintenance Personnel"),
+                ]:
+                    session.add(TollFreeCaller(
+                        phone_number=phone,
+                        display_name=name,
+                        role=role,
+                        status="ACTIVE",
+                        registered_at=now_str,
+                        notes=notes,
+                    ))
+                await session.commit()
+        except Exception as tf_err:
+            logger.debug(f"TollFree caller seed notice: {tf_err}")
+
         # Check if project exists
         result = await session.execute(select(Project).where(Project.name == "Default 5-Section Network"))
         existing = result.scalar_one_or_none()
@@ -1692,6 +1716,172 @@ async def update_setting(key: str, value: str = Query(...)):
             return {"key": key, "value": value}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ──────────────────────────────────────────────
+# Toll-Free Registered Caller Persistence API
+# ──────────────────────────────────────────────
+
+def _normalize_phone(phone: str) -> str:
+    if not phone:
+        return ""
+    phone = str(phone).strip()
+    has_plus = phone.startswith("+")
+    digits = re.sub(r"[^\d]", "", phone)
+    if not digits:
+        return ""
+    return f"+{digits}" if has_plus else digits
+
+
+@app.get("/api/v1/tollfree/check-caller")
+async def check_tollfree_caller(phone: str = Query(...)):
+    """Verify whether a caller phone number is registered and active in the backend DB."""
+    norm = _normalize_phone(phone)
+    digits = re.sub(r"[^\d]", "", norm)
+    last_10 = digits[-10:] if len(digits) >= 10 else ""
+    if not digits:
+        return {"authorized": False, "status": "UNREGISTERED", "caller_info": None, "message": "Invalid phone number."}
+    try:
+        async with async_session_factory() as session:
+            rows = (await session.execute(select(TollFreeCaller))).scalars().all()
+            matched = None
+            for row in rows:
+                r_digits = re.sub(r"[^\d]", "", row.phone_number or "")
+                if row.phone_number == norm or (digits and r_digits == digits) or (last_10 and len(r_digits) >= 10 and r_digits.endswith(last_10)):
+                    matched = row
+                    break
+            if not matched:
+                return {"authorized": False, "status": "UNREGISTERED", "caller_info": None, "message": f"Caller {phone} is not registered."}
+            info = {
+                "id": matched.id,
+                "phone_number": matched.phone_number,
+                "display_name": matched.display_name,
+                "role": matched.role,
+                "status": matched.status,
+                "registered_at": matched.registered_at,
+                "notes": matched.notes,
+            }
+            if matched.status == "BLOCKED":
+                return {"authorized": False, "status": "BLOCKED", "caller_info": info, "message": f"Caller {matched.display_name} is BLOCKED."}
+            return {"authorized": True, "status": "ACTIVE", "caller_info": info, "message": f"Authorized caller: {matched.display_name}."}
+    except Exception as e:
+        return {"authorized": False, "status": "DB_ERROR", "caller_info": None, "message": str(e)}
+
+
+@app.get("/api/v1/tollfree/registered-numbers")
+async def list_tollfree_callers():
+    """List all registered Toll-Free callers persisted in the database."""
+    try:
+        async with async_session_factory() as session:
+            rows = (await session.execute(select(TollFreeCaller).order_by(TollFreeCaller.id))).scalars().all()
+            return {
+                "success": True,
+                "count": len(rows),
+                "numbers": [
+                    {
+                        "id": r.id,
+                        "phone_number": r.phone_number,
+                        "display_name": r.display_name,
+                        "role": r.role,
+                        "status": r.status,
+                        "registered_at": r.registered_at,
+                        "updated_at": r.updated_at,
+                        "notes": r.notes,
+                    }
+                    for r in rows
+                ],
+            }
+    except Exception as e:
+        return {"success": False, "count": 0, "numbers": [], "error": str(e)}
+
+
+@app.post("/api/v1/tollfree/registered-numbers")
+async def register_tollfree_caller(payload: dict):
+    """Register or update an authorized caller phone number in the backend DB."""
+    phone = _normalize_phone(payload.get("phone_number", ""))
+    name = str(payload.get("display_name", "")).strip()
+    role = str(payload.get("role", "OPERATOR")).strip().upper()
+    status = str(payload.get("status", "ACTIVE")).strip().upper()
+    notes = str(payload.get("notes", "")).strip()
+    if not phone or not name:
+        raise HTTPException(status_code=400, detail="Phone number and display_name are required.")
+    digits = re.sub(r"[^\d]", "", phone)
+    last_10 = digits[-10:] if len(digits) >= 10 else ""
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    async with async_session_factory() as session:
+        rows = (await session.execute(select(TollFreeCaller))).scalars().all()
+        existing = None
+        for r in rows:
+            r_digits = re.sub(r"[^\d]", "", r.phone_number or "")
+            if r.phone_number == phone or (digits and r_digits == digits) or (last_10 and len(r_digits) >= 10 and r_digits.endswith(last_10)):
+                existing = r
+                break
+        if existing:
+            existing.phone_number = phone
+            existing.display_name = name
+            existing.role = role
+            existing.status = status
+            existing.updated_at = now_str
+            existing.notes = notes
+        else:
+            session.add(TollFreeCaller(
+                phone_number=phone,
+                display_name=name,
+                role=role,
+                status=status,
+                registered_at=now_str,
+                updated_at=now_str,
+                notes=notes,
+            ))
+        await session.commit()
+    return {"success": True, "phone_number": phone, "display_name": name, "status": status}
+
+
+@app.post("/api/v1/tollfree/registered-numbers/{phone_number}/block")
+async def block_tollfree_caller(phone_number: str):
+    return await _set_tollfree_caller_status(phone_number, "BLOCKED")
+
+
+@app.post("/api/v1/tollfree/registered-numbers/{phone_number}/unblock")
+async def unblock_tollfree_caller(phone_number: str):
+    return await _set_tollfree_caller_status(phone_number, "ACTIVE")
+
+
+async def _set_tollfree_caller_status(phone_number: str, status: str):
+    digits = re.sub(r"[^\d]", "", phone_number or "")
+    last_10 = digits[-10:] if len(digits) >= 10 else ""
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    async with async_session_factory() as session:
+        callers = (await session.execute(select(TollFreeCaller))).scalars().all()
+        updated = False
+        for c in callers:
+            c_digits = re.sub(r"[^\d]", "", c.phone_number or "")
+            if c.phone_number == _normalize_phone(phone_number) or (digits and c_digits == digits) or (last_10 and len(c_digits) >= 10 and c_digits.endswith(last_10)):
+                c.status = status
+                c.updated_at = now_str
+                updated = True
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Phone number {phone_number} not found.")
+        await session.commit()
+    return {"success": True, "message": f"Number {phone_number} is now {status}."}
+
+
+@app.delete("/api/v1/tollfree/registered-numbers/{phone_number}")
+async def delete_tollfree_caller(phone_number: str):
+    digits = re.sub(r"[^\d]", "", phone_number or "")
+    last_10 = digits[-10:] if len(digits) >= 10 else ""
+    async with async_session_factory() as session:
+        callers = (await session.execute(select(TollFreeCaller))).scalars().all()
+        deleted = False
+        for c in callers:
+            c_digits = re.sub(r"[^\d]", "", c.phone_number or "")
+            if c.phone_number == _normalize_phone(phone_number) or (digits and c_digits == digits) or (last_10 and len(c_digits) >= 10 and c_digits.endswith(last_10)):
+                await session.delete(c)
+                deleted = True
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Phone number {phone_number} not found.")
+        await session.commit()
+    return {"success": True, "message": f"Number {phone_number} deleted."}
 
 
 # ──────────────────────────────────────────────
