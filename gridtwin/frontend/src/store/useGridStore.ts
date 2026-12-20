@@ -24,7 +24,7 @@ const API_BASE = (
 
 const TOLLFREE_BASE = (
   import.meta.env.VITE_TOLLFREE_URL ||
-  'https://gridtwin-toll-free.onrender.com'
+  '/api/tollfree'
 ).replace(/\/$/, '');
 
 function syncTollFreeState(
@@ -32,7 +32,7 @@ function syncTollFreeState(
   reverseFeedActive: boolean,
   bypassActive: boolean
 ) {
-  fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
+  fetch(`${TOLLFREE_BASE}/towers/sync`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
