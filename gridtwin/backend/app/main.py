@@ -1480,7 +1480,8 @@ async def sync_hardware_state_endpoint(payload: dict):
     try:
         await ws_manager.broadcast("towers_synced", {
             "isolated_towers": iso_list,
-            "output_states": hardware_state["output_states"]
+            "output_states": hardware_state["output_states"],
+            "source_client": payload.get("source_client"),
         })
     except Exception:
         pass
