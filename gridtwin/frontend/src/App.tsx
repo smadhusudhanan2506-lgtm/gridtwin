@@ -76,7 +76,7 @@ export function App() {
         ws.onmessage = (event) => {
           try {
             const msg = JSON.parse(event.data);
-            handleWebSocketMessage(msg.type, msg.data || msg);
+            handleWebSocketMessage(msg.type, msg.payload || msg.data || msg);
           } catch (e) {
             console.error('WS JSON parse error:', e);
           }

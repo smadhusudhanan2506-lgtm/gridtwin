@@ -303,6 +303,9 @@ hardware_state = {
     "pending_commands": {}, # command_id -> dict
     "last_command": None,
     "physical_control_enabled": True,
+    "authoritative_states": {}, # tid -> "ON" | "OFF" set by operator/UI/IVR
+    "bypass_active": False,
+    "reverse_feed_active": False,
 }
 
 
@@ -364,8 +367,11 @@ async def _process_device_ack(device_id: str, payload: dict):
                 hardware_state["output_states"][output_id] = norm_state
 
         if output_states and isinstance(output_states, dict):
+            auth_states = hardware_state.get("authoritative_states", {})
             for tid, st in output_states.items():
                 if tid in hardware_state["output_states"]:
+                    if tid in auth_states and tid != output_id:
+                        continue
                     hardware_state["output_states"][tid] = st
 
         # Calculate latency
@@ -570,8 +576,12 @@ async def _process_device_status(device_id: str, payload: dict):
 
         states = payload.get("output_states", {})
         if isinstance(states, dict):
+            auth_states = hardware_state.get("authoritative_states", {})
             for tid in ["T1", "T2", "T3", "T4", "T5"]:
                 if tid in states:
+                    # Preserve operator-set UI/IVR state so periodic ESP32 heartbeats never revert isolated towers
+                    if tid in auth_states and states[tid] != auth_states[tid]:
+                        continue
                     hardware_state["output_states"][tid] = states[tid]
 
         await ws_manager.broadcast("hardware_status", {
@@ -913,6 +923,7 @@ async def operate_simulated_switch(switch_id: str, request: SwitchOperationReque
         tid = sw_tower_map[switch_id]
         new_state = "ON" if request.requested_state == "CLOSED" else "OFF"
         hardware_state["output_states"][tid] = new_state
+        hardware_state["authoritative_states"][tid] = new_state
         if mqtt_service.is_connected:
             try:
                 mqtt_service.send_command(
@@ -1219,6 +1230,9 @@ async def get_hardware_status():
         "mqtt_connected": mqtt_service.is_connected,
         "last_command": hardware_state["last_command"],
         "pending_command_count": len(hardware_state["pending_commands"]),
+        "isolated_towers": [t for t in ["T1", "T2", "T3", "T4", "T5"] if hardware_state["output_states"].get(t) == "OFF"],
+        "bypass_active": hardware_state.get("bypass_active", False),
+        "reverse_feed_active": hardware_state.get("reverse_feed_active", False),
     }
 
 
@@ -1249,6 +1263,7 @@ async def isolate_tower_endpoint(tower_id: str):
     
     # 1. Synchronize authoritative state immediately for instant IVR telephone & 3D UI updates
     hardware_state["output_states"][tid] = "OFF"
+    hardware_state["authoritative_states"][tid] = "OFF"
     sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
     if tid in sw_map:
         try:
@@ -1305,6 +1320,7 @@ async def restore_tower_endpoint(tower_id: str):
     
     # 1. Synchronize authoritative state immediately for instant IVR telephone & 3D UI updates
     hardware_state["output_states"][tid] = "ON"
+    hardware_state["authoritative_states"][tid] = "ON"
     sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
     if tid in sw_map:
         try:
@@ -1358,6 +1374,7 @@ async def set_all_towers_endpoint(payload: dict):
     # Synchronize all tower output states immediately
     for t in ["T1", "T2", "T3", "T4", "T5"]:
         hardware_state["output_states"][t] = state
+        hardware_state["authoritative_states"][t] = state
     
     # Synchronize simulation switches
     for sw in ["SW1", "SW2", "SW3", "SW4", "SW5"]:
@@ -1405,12 +1422,17 @@ async def sync_hardware_state_endpoint(payload: dict):
     Synchronizes authoritative tower isolation state from 3D Twin frontend.
     """
     iso_list = [str(x).upper() for x in payload.get("isolated_towers", [])]
+    if "bypass_active" in payload and payload["bypass_active"] is not None:
+        hardware_state["bypass_active"] = bool(payload["bypass_active"])
+    if "reverse_feed_active" in payload and payload["reverse_feed_active"] is not None:
+        hardware_state["reverse_feed_active"] = bool(payload["reverse_feed_active"])
     sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
     for tid in ["T1", "T2", "T3", "T4", "T5"]:
         is_iso = tid in iso_list
         prev_state = hardware_state["output_states"].get(tid, "ON")
         new_state = "OFF" if is_iso else "ON"
         hardware_state["output_states"][tid] = new_state
+        hardware_state["authoritative_states"][tid] = new_state
         if tid in sw_map:
             try:
                 simulator.operate_switch(sw_map[tid], "OPEN" if is_iso else "CLOSED")
@@ -1434,7 +1456,8 @@ async def sync_hardware_state_endpoint(payload: dict):
     try:
         await ws_manager.broadcast("towers_synced", {
             "isolated_towers": iso_list,
-            "output_states": hardware_state["output_states"]
+            "output_states": hardware_state["output_states"],
+            "source_client": payload.get("source_client"),
         })
     except Exception:
         pass

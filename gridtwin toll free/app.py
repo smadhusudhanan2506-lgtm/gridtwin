@@ -524,12 +524,27 @@ async def sync_towers_api(payload: dict):
     reverse_feed = payload.get("reverse_feed_active")
     bypass = payload.get("bypass_active")
     actor = payload.get("actor", "ui")
-    return gridtwin_client.sync_isolated_towers(
+    result = gridtwin_client.sync_isolated_towers(
         iso_list,
         reverse_feed_active=reverse_feed,
         bypass_active=bypass,
         actor=actor,
     )
+    # Forward authoritative isolation state to main backend so both services stay synced
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.5, connect=1.5)) as client:
+            await client.post(
+                f"{gridtwin_client.base_url}/api/v1/hardware/sync",
+                json={
+                    "isolated_towers": iso_list,
+                    "reverse_feed_active": reverse_feed,
+                    "bypass_active": bypass,
+                    "source_client": payload.get("source_client"),
+                },
+            )
+    except Exception as exc:
+        logger.debug(f"Backend sync forward notice: {exc}")
+    return result
 
 
 @app.get("/api/tts/speak")

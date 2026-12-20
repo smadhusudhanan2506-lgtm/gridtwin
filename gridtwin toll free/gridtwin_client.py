@@ -31,6 +31,8 @@ _GRID_META = {
     "bypass_active": False,
     "sync_revision": 0,
     "last_updated_by": "system",
+    "has_ui_sync": False,
+    "last_sync_at": 0.0,
 }
 
 
@@ -39,9 +41,9 @@ class GridTwinClient:
 
     def __init__(self, base_url: str = GRIDTWIN_BACKEND_URL, timeout: float = BACKEND_TIMEOUT_SECONDS):
         self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
-        # Fast connect timeout (0.4s) so callers never wait if backend is offline
-        self._http_timeout = httpx.Timeout(timeout=self.timeout, connect=0.4)
+        self.timeout = max(float(timeout), 4.0)
+        # Allow reliable HTTPS TLS handshake to cloud backend
+        self._http_timeout = httpx.Timeout(timeout=self.timeout, connect=2.5)
         self._offline_until = 0.0  # Unix timestamp to skip HTTP calls if known offline
 
     def _is_known_offline(self) -> bool:
@@ -193,19 +195,119 @@ class GridTwinClient:
             "raw_state": "ISOLATED" if fb["is_isolated"] else "NORMAL",
         }
 
+    def _resolve_isolated_map(self, hw: Optional[Dict], sim: Optional[Dict]) -> Dict[str, bool]:
+        """Resolve authoritative isolation status per tower across UI sync, hardware, and simulation."""
+        use_local_sync = (
+            _GRID_META["has_ui_sync"]
+            and (time.time() - _GRID_META["last_sync_at"] < 15.0)
+        )
+        hw_outputs = (hw or {}).get("output_states") or {}
+        hw_isolated = set(str(x).upper() for x in ((hw or {}).get("isolated_towers") or []))
+        sw_states = (sim or {}).get("switch_states") or {}
+
+        iso_map: Dict[str, bool] = {}
+        for num, tmeta in TOWERS.items():
+            tid = tmeta["id"]
+            if use_local_sync:
+                iso_map[tid] = bool(_FALLBACK_STATE.get(tid, {}).get("is_isolated", False))
+            elif hw_outputs:
+                out_st = str(hw_outputs.get(tid, "ON")).upper()
+                iso_map[tid] = (tid in hw_isolated) or (out_st in ("OFF", "ISOLATED"))
+            elif sw_states:
+                sw_id = f"SW{num}"
+                iso_map[tid] = (sw_states.get(sw_id) == "OPEN") or (sw_states.get(f"SW-T{num}") == "OPEN") or bool(_FALLBACK_STATE.get(tid, {}).get("is_isolated", False))
+            else:
+                iso_map[tid] = bool(_FALLBACK_STATE.get(tid, {}).get("is_isolated", False))
+        return iso_map
+
+    def _evaluate_tower_with_reachability(
+        self,
+        tower_number: str,
+        hw: Optional[Dict],
+        iso_map: Dict[str, bool],
+        reachable_map: Dict[str, bool],
+        bypass_active: bool,
+        reverse_feed_active: bool,
+    ) -> Dict[str, Any]:
+        tower_meta = TOWERS.get(str(tower_number))
+        if not tower_meta:
+            raise ValueError(f"Invalid tower number {tower_number}. Must be 1 to 5.")
+
+        tower_id = tower_meta["id"]
+        is_isolated = iso_map.get(tower_id, False)
+        is_energized = reachable_map.get(tower_id, not is_isolated)
+
+        telemetry = (hw or {}).get("telemetry", {})
+        raw_current = float(telemetry.get("current_ma") or 0.0)
+        raw_voltage = float(telemetry.get("bus_voltage_v") or 0.0)
+        has_live_sensor = (telemetry.get("sensor_status") == "OK" and raw_voltage > 0.05)
+
+        if not is_energized:
+            current_ma = 0.0
+            voltage_v = 0.0
+        elif has_live_sensor:
+            current_ma = raw_current if raw_current > 0.0 else 145.0
+            voltage_v = raw_voltage
+        else:
+            current_ma = 145.0
+            voltage_v = 5.0
+
+        return {
+            "tower_number": str(tower_number),
+            "tower_id": tower_id,
+            "tower_name": tower_meta["name"],
+            "is_isolated": is_isolated,
+            "current_passing": is_energized,
+            "current_ma": round(current_ma, 1),
+            "voltage_v": round(voltage_v, 2),
+            "reverse_feed_active": reverse_feed_active,
+            "bypass_active": bypass_active,
+            "sync_revision": _GRID_META["sync_revision"],
+            "last_updated_by": _GRID_META["last_updated_by"],
+            "source": "hardware" if (hw and "output_states" in hw) else "sync",
+            "sensor_mode": "LIVE_INA219" if has_live_sensor else "CALIBRATED_MODEL",
+            "device_status": (hw or {}).get("status", "ONLINE"),
+            "raw_state": "ISOLATED" if is_isolated else ("ENERGIZED" if is_energized else "CUTOFF"),
+        }
+
     async def get_tower_status(self, tower_number: str) -> Dict[str, Any]:
         """Get the live status of a specific tower (1 to 5)."""
-        hw = await self.fetch_hardware_status()
-        sim = await self.fetch_simulation_connectivity()
-        return self._evaluate_tower_state(tower_number, hw, sim)
+        all_towers = await self.get_all_towers_status()
+        if str(tower_number) not in all_towers:
+            raise ValueError(f"Invalid tower number {tower_number}. Must be 1 to 5.")
+        return all_towers[str(tower_number)]
 
     async def get_all_towers_status(self) -> Dict[str, Any]:
-        """Retrieve status for all 5 towers simultaneously with single batch fetch."""
+        """Retrieve status for all 5 towers simultaneously with upstream/bypass propagation."""
         hw = await self.fetch_hardware_status()
-        sim = await self.fetch_simulation_connectivity()
+        sim = None if (hw and "output_states" in hw) else await self.fetch_simulation_connectivity()
+
+        iso_map = self._resolve_isolated_map(hw, sim)
+        use_local_meta = _GRID_META["has_ui_sync"] and (time.time() - _GRID_META["last_sync_at"] < 15.0)
+        bypass_active = (
+            _GRID_META["bypass_active"]
+            if (use_local_meta or not hw or "bypass_active" not in hw)
+            else bool(hw.get("bypass_active"))
+        )
+        reverse_feed_active = (
+            _GRID_META["reverse_feed_active"]
+            if (use_local_meta or not hw or "reverse_feed_active" not in hw)
+            else bool(hw.get("reverse_feed_active"))
+        )
+
+        reachable_map: Dict[str, bool] = {}
+        main_reach = True
+        for num in ["1", "2", "3", "4", "5"]:
+            tid = TOWERS[num]["id"]
+            is_iso = iso_map.get(tid, False)
+            main_reach = main_reach and (not is_iso)
+            reachable_map[tid] = (not is_iso) and (main_reach or bypass_active)
+
         results = {}
         for num in ["1", "2", "3", "4", "5"]:
-            results[num] = self._evaluate_tower_state(num, hw, sim)
+            results[num] = self._evaluate_tower_with_reachability(
+                num, hw, iso_map, reachable_map, bypass_active, reverse_feed_active
+            )
         return results
 
     async def isolate_tower(self, tower_id: str, actor: str = "api") -> Dict[str, Any]:
@@ -222,6 +324,8 @@ class GridTwinClient:
             _FALLBACK_STATE[tid]["voltage_v"] = 0.0
         _GRID_META["sync_revision"] += 1
         _GRID_META["last_updated_by"] = actor
+        _GRID_META["has_ui_sync"] = True
+        _GRID_META["last_sync_at"] = time.time()
 
         url = f"{self.base_url}/api/v1/hardware/isolate/{tid}"
         try:
@@ -247,6 +351,8 @@ class GridTwinClient:
             _FALLBACK_STATE[tid]["voltage_v"] = 5.0
         _GRID_META["sync_revision"] += 1
         _GRID_META["last_updated_by"] = actor
+        _GRID_META["has_ui_sync"] = True
+        _GRID_META["last_sync_at"] = time.time()
 
         url = f"{self.base_url}/api/v1/hardware/restore/{tid}"
         try:
@@ -281,6 +387,8 @@ class GridTwinClient:
             _GRID_META["bypass_active"] = bool(bypass_active)
         _GRID_META["sync_revision"] += 1
         _GRID_META["last_updated_by"] = actor
+        _GRID_META["has_ui_sync"] = True
+        _GRID_META["last_sync_at"] = time.time()
         return {
             "status": "SUCCESS",
             "isolated_towers": sorted(list(iso_set)),
