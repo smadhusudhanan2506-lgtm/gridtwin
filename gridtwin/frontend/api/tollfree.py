@@ -34,9 +34,9 @@ NEURAL_VOICES = {
 }
 
 VOICE_CONFIG = {
-    "ta": {"language": "ta-IN", "voice": "Google.ta-IN-Standard-A"},
-    "en": {"language": "en-IN", "voice": "Google.en-IN-Standard-A"},
-    "hi": {"language": "hi-IN", "voice": "Google.hi-IN-Standard-A"},
+    "ta": {"language": "ta-IN", "voice": "Google.ta-IN-Wavenet-A"},
+    "en": {"language": "en-IN", "voice": "Google.en-IN-Wavenet-A"},
+    "hi": {"language": "hi-IN", "voice": "Google.hi-IN-Wavenet-A"},
 }
 
 LANGUAGES = {
@@ -168,20 +168,10 @@ def get_public_base_url(request: Request) -> str:
     return base
 
 
-def build_play_tag(
-    request: Request,
-    text: str,
-    lang: str = "en",
-    static_file: Optional[str] = None,
-    prefer_static: bool = False,
-) -> str:
-    base_url = get_public_base_url(request)
-    if prefer_static and static_file:
-        return f"<Play>{xml_escape(f'{base_url}/audio/{static_file}')}</Play>"
-    tts_url = f"{base_url}/api/tollfree/tts.mp3?lang={quote(lang)}&text={quote(text)}"
-    if static_file:
-        tts_url += f"&fallback={quote(static_file)}"
-    return f"<Play>{xml_escape(tts_url)}</Play>"
+def build_say_tag(text: str, lang: str = "en") -> str:
+    """Return a carrier-native Twilio Google WaveNet Female <Say> tag (zero MP3 codec silence)."""
+    cfg = VOICE_CONFIG.get(lang, VOICE_CONFIG["en"])
+    return f'<Say voice="{cfg["voice"]}" language="{cfg["language"]}">{xml_escape(text)}</Say>'
 
 
 def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> str:
@@ -305,7 +295,7 @@ def check_caller_fallback(raw_phone: str) -> Dict[str, Any]:
 
 
 async def verify_caller(raw_phone: str) -> Dict[str, Any]:
-    data = await fetch_backend_json("GET", "/api/v1/tollfree/check-caller", timeout=4.0, params={"phone": raw_phone})
+    data = await fetch_backend_json("GET", "/api/v1/tollfree/check-caller", timeout=2.5, params={"phone": raw_phone})
     if data and data.get("status") != "DB_ERROR":
         return data
     return check_caller_fallback(raw_phone)
@@ -344,7 +334,7 @@ async def get_all_towers_state() -> Dict[str, Any]:
 
 
 async def record_call_log(payload: Dict[str, Any]):
-    await fetch_backend_json("POST", "/api/v1/tollfree/call-logs", timeout=2.5, json=payload)
+    await fetch_backend_json("POST", "/api/v1/tollfree/call-logs", timeout=1.5, json=payload)
 
 
 # ──────────────────────────────────────────────
@@ -398,6 +388,7 @@ async def ivr_welcome(request: Request):
         or ""
     )
     call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
+    base_url = get_public_base_url(request)
 
     if caller_number:
         auth = await verify_caller(str(caller_number))
@@ -413,19 +404,36 @@ async def ivr_welcome(request: Request):
                 "status": f"REJECTED_{reason}",
             })
             prompts = ACCESS_DENIED_BLOCKED if reason == "BLOCKED" else ACCESS_DENIED_UNREGISTERED
-            en_tag = build_play_tag(request, prompts["en"], "en", static_file="invalid_tower_en.mp3")
-            ta_tag = build_play_tag(request, prompts["ta"], "ta", static_file="invalid_tower_ta.mp3")
-            hi_tag = build_play_tag(request, prompts["hi"], "hi", static_file="invalid_tower_hi.mp3")
+            en_tag = build_say_tag(prompts["en"], "en")
+            ta_tag = build_say_tag(prompts["ta"], "ta")
+            hi_tag = build_say_tag(prompts["hi"], "hi")
             return twiml_response(f"{en_tag}\n{ta_tag}\n{hi_tag}\n<Hangup/>")
 
-    welcome_tag = build_play_tag(request, WELCOME_PROMPTS[1]["text"], "en", static_file="welcome_all.mp3", prefer_static=True)
-    timeout_tag = build_play_tag(request, "No input received.", "en", static_file="welcome_timeout.mp3", prefer_static=True)
+        caller_name = (auth.get("caller_info") or {}).get("display_name") or "Authorized Caller"
+        await record_call_log({
+            "caller_number": str(caller_number),
+            "caller_name": caller_name,
+            "call_type": "TWILIO_INBOUND",
+            "language": "en",
+            "spoken_response": "Connected to GridTwin Hotline — Language Selection",
+            "call_sid": str(call_sid) if call_sid else None,
+            "status": "CONNECTED",
+        })
+
+    ta_welcome = build_say_tag(WELCOME_PROMPTS[0]["text"], "ta")
+    en_welcome = build_say_tag(WELCOME_PROMPTS[1]["text"], "en")
+    hi_welcome = build_say_tag(WELCOME_PROMPTS[2]["text"], "hi")
+    timeout_tag = build_say_tag("We did not receive any input. Let us try once more.", "en")
+    lang_action = xml_escape(f"{base_url}/ivr/language-selected")
+    welcome_url = xml_escape(f"{base_url}/ivr/welcome")
     return twiml_response(f"""
-    <Gather numDigits="1" action="/ivr/language-selected" method="POST" timeout="8">
-        {welcome_tag}
+    <Gather numDigits="1" action="{lang_action}" method="POST" timeout="8">
+        {ta_welcome}
+        {en_welcome}
+        {hi_welcome}
     </Gather>
     {timeout_tag}
-    <Redirect>/ivr/welcome</Redirect>
+    <Redirect>{welcome_url}</Redirect>
     """)
 
 
@@ -436,24 +444,27 @@ async def ivr_language_selected(
     digits: Optional[str] = Query(None),
     lang: Optional[str] = Query(None),
 ):
+    base_url = get_public_base_url(request)
     selected_digit = Digits or digits
     if not selected_digit and lang:
         selected_lang = lang
     else:
         lang_data = LANGUAGES.get(str(selected_digit))
         if not lang_data:
-            err_tag = build_play_tag(request, "Invalid selection. Please press 1 for Tamil, 2 for English, or 3 for Hindi.", "en", static_file="welcome_all.mp3")
-            return twiml_response(f"{err_tag}\n<Redirect>/ivr/welcome</Redirect>")
+            err_tag = build_say_tag("Invalid selection. Please press 1 for Tamil, 2 for English, or 3 for Hindi.", "en")
+            return twiml_response(f"{err_tag}\n<Redirect>{xml_escape(f'{base_url}/ivr/welcome')}</Redirect>")
         selected_lang = lang_data["code"]
 
-    prompt_tag = build_play_tag(request, TOWER_SELECTION_PROMPTS[selected_lang], selected_lang, static_file=f"prompt_tower_{selected_lang}.mp3", prefer_static=True)
-    timeout_tag = build_play_tag(request, TIMEOUT_PROMPTS[selected_lang], selected_lang, static_file=f"timeout_{selected_lang}.mp3", prefer_static=True)
+    prompt_tag = build_say_tag(TOWER_SELECTION_PROMPTS[selected_lang], selected_lang)
+    timeout_tag = build_say_tag(TIMEOUT_PROMPTS[selected_lang], selected_lang)
+    tower_action = xml_escape(f"{base_url}/ivr/tower-selected?lang={selected_lang}")
+    retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={selected_lang}")
     return twiml_response(f"""
-    <Gather numDigits="1" action="/ivr/tower-selected?lang={selected_lang}" method="POST" timeout="8">
+    <Gather numDigits="1" action="{tower_action}" method="POST" timeout="8">
         {prompt_tag}
     </Gather>
     {timeout_tag}
-    <Redirect>/ivr/language-selected?lang={selected_lang}</Redirect>
+    <Redirect>{retry_url}</Redirect>
     """)
 
 
@@ -464,10 +475,12 @@ async def ivr_tower_selected(
     digits: Optional[str] = Query(None),
     lang: str = Query("en"),
 ):
+    base_url = get_public_base_url(request)
     selected_digit = Digits or digits
     if not selected_digit or selected_digit not in ["1", "2", "3", "4", "5"]:
-        inv_tag = build_play_tag(request, INVALID_TOWER_PROMPTS.get(lang, INVALID_TOWER_PROMPTS["en"]), lang, static_file=f"invalid_tower_{lang}.mp3", prefer_static=True)
-        return twiml_response(f"{inv_tag}\n<Redirect>/ivr/language-selected?lang={lang}</Redirect>")
+        inv_tag = build_say_tag(INVALID_TOWER_PROMPTS.get(lang, INVALID_TOWER_PROMPTS["en"]), lang)
+        retry_url = xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")
+        return twiml_response(f"{inv_tag}\n<Redirect>{retry_url}</Redirect>")
 
     towers = await get_all_towers_state()
     tower_data = towers[selected_digit]
@@ -496,15 +509,15 @@ async def ivr_tower_selected(
         "status": "COMPLETED",
     })
 
-    state_prefix = "isolated" if is_isolated else "active"
-    status_tag = build_play_tag(request, status_text, lang, static_file=f"tower_{selected_digit}_{state_prefix}_{lang}.mp3", prefer_static=False)
-    menu_tag = build_play_tag(request, menu_text, lang, static_file=f"menu_{lang}.mp3", prefer_static=False)
-    goodbye_tag = build_play_tag(request, goodbye_text, lang, static_file=f"goodbye_{lang}.mp3", prefer_static=True)
+    status_tag = build_say_tag(status_text, lang)
+    menu_tag = build_say_tag(menu_text, lang)
+    goodbye_tag = build_say_tag(goodbye_text, lang)
+    menu_action = xml_escape(f"{base_url}/ivr/menu-options?lang={lang}&tower={selected_digit}")
 
     return twiml_response(f"""
     {status_tag}
     <Pause length="1"/>
-    <Gather numDigits="1" action="/ivr/menu-options?lang={lang}&amp;tower={selected_digit}" method="POST" timeout="10">
+    <Gather numDigits="1" action="{menu_action}" method="POST" timeout="10">
         {menu_tag}
     </Gather>
     {goodbye_tag}
@@ -520,9 +533,10 @@ async def ivr_menu_options(
     lang: str = Query("en"),
     tower: Optional[str] = Query(None),
 ):
+    base_url = get_public_base_url(request)
     selected_digit = Digits or digits
     if selected_digit == "1":
-        return twiml_response(f'<Redirect>/ivr/language-selected?lang={lang}</Redirect>')
+        return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/language-selected?lang={lang}")}</Redirect>')
 
     if selected_digit == "2" and tower in ["1", "2", "3", "4", "5"]:
         towers = await get_all_towers_state()
@@ -562,13 +576,14 @@ async def ivr_menu_options(
             "status": "CONTROL_ACTION",
         })
 
-        confirm_tag = build_play_tag(request, confirm_text, lang, static_file=f"tower_{tower}_{'isolated' if new_isolated else 'active'}_{lang}.mp3")
-        menu_tag = build_play_tag(request, menu_text, lang, static_file=f"menu_{lang}.mp3")
-        goodbye_tag = build_play_tag(request, goodbye_text, lang, static_file=f"goodbye_{lang}.mp3", prefer_static=True)
+        confirm_tag = build_say_tag(confirm_text, lang)
+        menu_tag = build_say_tag(menu_text, lang)
+        goodbye_tag = build_say_tag(goodbye_text, lang)
+        menu_action = xml_escape(f"{base_url}/ivr/menu-options?lang={lang}&tower={tower}")
         return twiml_response(f"""
         {confirm_tag}
         <Pause length="1"/>
-        <Gather numDigits="1" action="/ivr/menu-options?lang={lang}&amp;tower={tower}" method="POST" timeout="10">
+        <Gather numDigits="1" action="{menu_action}" method="POST" timeout="10">
             {menu_tag}
         </Gather>
         {goodbye_tag}
@@ -576,10 +591,10 @@ async def ivr_menu_options(
         """)
 
     if selected_digit == "9":
-        return twiml_response('<Redirect>/ivr/welcome</Redirect>')
+        return twiml_response(f'<Redirect>{xml_escape(f"{base_url}/ivr/welcome")}</Redirect>')
 
     goodbye_text = GOODBYE_PROMPTS.get(lang, GOODBYE_PROMPTS["en"])
-    goodbye_tag = build_play_tag(request, goodbye_text, lang, static_file=f"goodbye_{lang}.mp3", prefer_static=True)
+    goodbye_tag = build_say_tag(goodbye_text, lang)
     return twiml_response(f"{goodbye_tag}\n<Hangup/>")
 
 
