@@ -55,6 +55,7 @@ TOWERS = {
 
 DEFAULT_CALLERS = [
     {"phone_number": "+15738595176", "display_name": "Official GridTwin Hotline", "role": "SYSTEM_GATEWAY", "status": "ACTIVE"},
+    {"phone_number": "+918610086002", "display_name": "Madhu (Primary Mobile)", "role": "GRID_ADMIN", "status": "ACTIVE"},
     {"phone_number": "+919876543210", "display_name": "Madhu (Chief Grid Controller)", "role": "GRID_ADMIN", "status": "ACTIVE"},
     {"phone_number": "+919444012345", "display_name": "Substation Operations Desk", "role": "OPERATOR", "status": "ACTIVE"},
     {"phone_number": "+18005550199", "display_name": "Field Line Inspector (T1-T5)", "role": "FIELD_TECH", "status": "ACTIVE"},

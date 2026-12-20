@@ -278,6 +278,7 @@ async def seed_tollfree_callers():
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         defaults = [
             ("+15738595176", "Official GridTwin Hotline", "SYSTEM_GATEWAY", "ACTIVE", now_str, "Twilio Direct Inbound"),
+            ("+918610086002", "Madhu (Primary Mobile)", "GRID_ADMIN", "ACTIVE", now_str, "Authorized Mobile Controller"),
             ("+919876543210", "Madhu (Chief Grid Controller)", "GRID_ADMIN", "ACTIVE", now_str, "Authorized Primary Dispatcher"),
             ("+919444012345", "Substation Operations Desk", "OPERATOR", "ACTIVE", now_str, "Substation 33/11kV Main Feed Control"),
             ("+18005550199", "Field Line Inspector (T1-T5)", "FIELD_TECH", "ACTIVE", now_str, "Corridor Maintenance Personnel"),
