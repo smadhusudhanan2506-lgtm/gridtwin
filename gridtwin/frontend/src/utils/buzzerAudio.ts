@@ -7,6 +7,8 @@ class ReverseFeedBuzzerService {
   private audioCtx: AudioContext | null = null;
   private intervalId: any = null;
   private isRunning = false;
+  private activeOscs: OscillatorNode[] = [];
+  private masterGain: GainNode | null = null;
 
   private getContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
@@ -22,67 +24,80 @@ class ReverseFeedBuzzerService {
     return this.audioCtx;
   }
 
+  private stopActiveNodes(): void {
+    for (const osc of this.activeOscs) {
+      try {
+        osc.stop();
+        osc.disconnect();
+      } catch {}
+    }
+    this.activeOscs = [];
+    if (this.masterGain) {
+      try {
+        this.masterGain.disconnect();
+      } catch {}
+      this.masterGain = null;
+    }
+  }
+
   public start(): void {
     if (this.isRunning) return;
     this.isRunning = true;
     this.getContext();
 
-    let step = 0;
-
-    const playAlarmCycle = () => {
+    const playEmergencySiren = () => {
       if (!this.isRunning) return;
       const c = this.getContext();
       if (!c) return;
 
       try {
+        this.stopActiveNodes();
         const now = c.currentTime;
+        const cycleSec = 0.9;
 
-        // Industrial Dual-Tone Emergency Alert Alarm (alternating Hi-Lo / rising siren chirps)
-        const triggerTone = (startOffset: number, dur: number, startFreq: number, endFreq: number) => {
-          const oscMain = c.createOscillator();
-          const oscHarmonic = c.createOscillator();
-          const gain = c.createGain();
+        const filter = c.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(2200, now);
 
-          oscMain.type = 'triangle';
-          oscMain.frequency.setValueAtTime(startFreq, now + startOffset);
-          oscMain.frequency.linearRampToValueAtTime(endFreq, now + startOffset + dur);
+        const gain = c.createGain();
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.28, now + 0.04);
+        gain.gain.setValueAtTime(0.28, now + cycleSec - 0.05);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + cycleSec);
 
-          oscHarmonic.type = 'sine';
-          oscHarmonic.frequency.setValueAtTime(startFreq * 1.5, now + startOffset);
-          oscHarmonic.frequency.linearRampToValueAtTime(endFreq * 1.5, now + startOffset + dur);
+        // Dual detuned sawtooth + square oscillators for an unmistakable emergency siren
+        const osc1 = c.createOscillator();
+        osc1.type = 'sawtooth';
+        osc1.frequency.setValueAtTime(550, now);
+        osc1.frequency.linearRampToValueAtTime(1350, now + 0.45);
+        osc1.frequency.linearRampToValueAtTime(550, now + cycleSec);
 
-          gain.gain.setValueAtTime(0.001, now + startOffset);
-          gain.gain.linearRampToValueAtTime(0.24, now + startOffset + 0.02);
-          gain.gain.setValueAtTime(0.22, now + startOffset + dur - 0.04);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + dur);
+        const osc2 = c.createOscillator();
+        osc2.type = 'square';
+        osc2.frequency.setValueAtTime(554, now);
+        osc2.frequency.linearRampToValueAtTime(1358, now + 0.45);
+        osc2.frequency.linearRampToValueAtTime(554, now + cycleSec);
 
-          oscMain.connect(gain);
-          oscHarmonic.connect(gain);
-          gain.connect(c.destination);
+        osc1.connect(filter);
+        osc2.connect(filter);
+        filter.connect(gain);
+        gain.connect(c.destination);
 
-          oscMain.start(now + startOffset);
-          oscHarmonic.start(now + startOffset);
-          oscMain.stop(now + startOffset + dur);
-          oscHarmonic.stop(now + startOffset + dur);
-        };
+        osc1.start(now);
+        osc2.start(now);
+        osc1.stop(now + cycleSec);
+        osc2.stop(now + cycleSec);
 
-        if (step % 2 === 0) {
-          // Urgent double rising alert chirp (WEE-WEE)
-          triggerTone(0.0, 0.16, 840, 1220);
-          triggerTone(0.20, 0.16, 920, 1320);
-        } else {
-          // Deep warning alert tone (WOO)
-          triggerTone(0.0, 0.30, 1080, 680);
-        }
-        step += 1;
+        this.activeOscs = [osc1, osc2];
+        this.masterGain = gain;
       } catch (err) {
         console.warn('[Buzzer] Web Audio error:', err);
       }
     };
 
-    // Play first alert alarm burst immediately, then repeat urgent Hi-Lo alarm cadence
-    playAlarmCycle();
-    this.intervalId = setInterval(playAlarmCycle, 440);
+    // Play emergency siren immediately and loop seamlessly every 900ms
+    playEmergencySiren();
+    this.intervalId = setInterval(playEmergencySiren, 900);
   }
 
   public stop(): void {
@@ -91,6 +106,7 @@ class ReverseFeedBuzzerService {
       clearInterval(this.intervalId);
       this.intervalId = null;
     }
+    this.stopActiveNodes();
   }
 
   public isActive(): boolean {
