@@ -305,30 +305,6 @@ hardware_state = {
     "physical_control_enabled": True,
 }
 
-authoritative_grid_meta = {
-    "isolated_towers": [],
-    "reverse_feed_active": False,
-    "bypass_active": False,
-    "sync_revision": 0,
-    "last_updated_by": "system",
-}
-
-
-def _apply_authoritative_grid_state(iso_list: list, actor: str = "system"):
-    clean = [t for t in ["T1", "T2", "T3", "T4", "T5"] if t in {str(x).upper() for x in iso_list}]
-    authoritative_grid_meta["isolated_towers"] = clean
-    authoritative_grid_meta["sync_revision"] += 1
-    authoritative_grid_meta["last_updated_by"] = actor
-    sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
-    for tid in ["T1", "T2", "T3", "T4", "T5"]:
-        is_iso = tid in clean
-        hardware_state["output_states"][tid] = "OFF" if is_iso else "ON"
-        try:
-            simulator.operate_switch(sw_map[tid], "OPEN" if is_iso else "CLOSED")
-        except Exception:
-            pass
-    return clean
-
 
 # ──────────────────────────────────────────────
 # MQTT Callbacks & Telemetry Processing
@@ -594,11 +570,8 @@ async def _process_device_status(device_id: str, payload: dict):
 
         states = payload.get("output_states", {})
         if isinstance(states, dict):
-            protected_iso = set(authoritative_grid_meta.get("isolated_towers", []))
             for tid in ["T1", "T2", "T3", "T4", "T5"]:
-                if tid in protected_iso:
-                    hardware_state["output_states"][tid] = "OFF"
-                elif tid in states:
+                if tid in states:
                     hardware_state["output_states"][tid] = states[tid]
 
         await ws_manager.broadcast("hardware_status", {
@@ -1224,9 +1197,6 @@ async def send_physical_command(request: PhysicalCommandRequest):
 @app.get("/api/hardware/status")
 async def get_hardware_status():
     """Get the authoritative physical hardware status, pin mappings, and telemetry."""
-    outputs = dict(hardware_state["output_states"])
-    for tid in authoritative_grid_meta.get("isolated_towers", []):
-        outputs[tid] = "OFF"
     dev = {
         "device_id": hardware_state["device_id"],
         "name": hardware_state["name"],
@@ -1238,7 +1208,7 @@ async def get_hardware_status():
         "roundtrip_latency_ms": hardware_state["roundtrip_latency_ms"],
         "uptime_ms": hardware_state.get("uptime_ms", 0),
         "wifi_rssi": hardware_state.get("wifi_rssi", 0),
-        "output_states": outputs,
+        "output_states": hardware_state["output_states"],
         "relay_pins": hardware_state["relay_pins"],
         "is_enabled": hardware_state["physical_control_enabled"],
     }
@@ -1249,11 +1219,6 @@ async def get_hardware_status():
         "mqtt_connected": mqtt_service.is_connected,
         "last_command": hardware_state["last_command"],
         "pending_command_count": len(hardware_state["pending_commands"]),
-        "isolated_towers": authoritative_grid_meta["isolated_towers"],
-        "reverse_feed_active": authoritative_grid_meta["reverse_feed_active"],
-        "bypass_active": authoritative_grid_meta["bypass_active"],
-        "sync_revision": authoritative_grid_meta["sync_revision"],
-        "last_updated_by": authoritative_grid_meta["last_updated_by"],
     }
 
 
@@ -1273,7 +1238,7 @@ async def send_hardware_command(req: HardwareCommandRequest):
 
 @app.post("/api/v1/hardware/isolate/{tower_id}")
 @app.post("/api/hardware/isolate/{tower_id}")
-async def isolate_tower_endpoint(tower_id: str, actor: str = Query("api")):
+async def isolate_tower_endpoint(tower_id: str):
     """
     Dedicated endpoint to ISOLATE a single tower (e.g. Tower 3 or Tower 4).
     Turns off the tower's relay output and opens simulated switch.
@@ -1283,9 +1248,13 @@ async def isolate_tower_endpoint(tower_id: str, actor: str = Query("api")):
         raise HTTPException(status_code=400, detail=f"Invalid tower ID {tower_id}. Must be T1-T5.")
     
     # 1. Synchronize authoritative state immediately for instant IVR telephone & 3D UI updates
-    cur_iso = set(authoritative_grid_meta.get("isolated_towers", []))
-    cur_iso.add(tid)
-    _apply_authoritative_grid_state(list(cur_iso), actor=actor)
+    hardware_state["output_states"][tid] = "OFF"
+    sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
+    if tid in sw_map:
+        try:
+            simulator.operate_switch(sw_map[tid], "OPEN")
+        except Exception:
+            pass
     
     # 2. Broadcast immediately to WebSocket clients (3D Lab and dashboards)
     try:
@@ -1325,7 +1294,7 @@ async def isolate_tower_endpoint(tower_id: str, actor: str = Query("api")):
 
 @app.post("/api/v1/hardware/restore/{tower_id}")
 @app.post("/api/hardware/restore/{tower_id}")
-async def restore_tower_endpoint(tower_id: str, actor: str = Query("api")):
+async def restore_tower_endpoint(tower_id: str):
     """
     Dedicated endpoint to RESTORE a single tower.
     Energizes the tower's relay output and closes simulated switch.
@@ -1335,9 +1304,13 @@ async def restore_tower_endpoint(tower_id: str, actor: str = Query("api")):
         raise HTTPException(status_code=400, detail=f"Invalid tower ID {tower_id}. Must be T1-T5.")
     
     # 1. Synchronize authoritative state immediately for instant IVR telephone & 3D UI updates
-    cur_iso = set(authoritative_grid_meta.get("isolated_towers", []))
-    cur_iso.discard(tid)
-    _apply_authoritative_grid_state(list(cur_iso), actor=actor)
+    hardware_state["output_states"][tid] = "ON"
+    sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
+    if tid in sw_map:
+        try:
+            simulator.operate_switch(sw_map[tid], "CLOSED")
+        except Exception:
+            pass
     
     # 2. Broadcast immediately to WebSocket clients
     try:
@@ -1383,7 +1356,15 @@ async def set_all_towers_endpoint(payload: dict):
     action = "ALL_ON" if state == "ON" else "ALL_OFF"
     
     # Synchronize all tower output states immediately
-    _apply_authoritative_grid_state([] if state == "ON" else ["T1", "T2", "T3", "T4", "T5"], actor="api")
+    for t in ["T1", "T2", "T3", "T4", "T5"]:
+        hardware_state["output_states"][t] = state
+    
+    # Synchronize simulation switches
+    for sw in ["SW1", "SW2", "SW3", "SW4", "SW5"]:
+        try:
+            simulator.operate_switch(sw, "CLOSED" if state == "ON" else "OPEN")
+        except Exception:
+            pass
 
     # Broadcast to WebSockets
     try:
@@ -1423,18 +1404,19 @@ async def sync_hardware_state_endpoint(payload: dict):
     """
     Synchronizes authoritative tower isolation state from 3D Twin frontend.
     """
-    if payload.get("reverse_feed_active") is not None:
-        authoritative_grid_meta["reverse_feed_active"] = bool(payload["reverse_feed_active"])
-    if payload.get("bypass_active") is not None:
-        authoritative_grid_meta["bypass_active"] = bool(payload["bypass_active"])
-
-    raw_iso = [str(x).upper() for x in payload.get("isolated_towers", [])]
-    prev_outputs = dict(hardware_state["output_states"])
-    iso_list = _apply_authoritative_grid_state(raw_iso, actor=str(payload.get("actor", "ui")))
+    iso_list = [str(x).upper() for x in payload.get("isolated_towers", [])]
+    sw_map = {"T1": "SW1", "T2": "SW2", "T3": "SW3", "T4": "SW4", "T5": "SW5"}
     for tid in ["T1", "T2", "T3", "T4", "T5"]:
         is_iso = tid in iso_list
-        prev_state = prev_outputs.get(tid, "ON")
+        prev_state = hardware_state["output_states"].get(tid, "ON")
         new_state = "OFF" if is_iso else "ON"
+        hardware_state["output_states"][tid] = new_state
+        if tid in sw_map:
+            try:
+                simulator.operate_switch(sw_map[tid], "OPEN" if is_iso else "CLOSED")
+            except Exception:
+                pass
+        
         # Dispatch to physical hardware via MQTT whenever state changed
         if mqtt_service.is_connected and prev_state != new_state:
             try:

@@ -32,15 +32,16 @@ function syncTollFreeState(
   reverseFeedActive: boolean,
   bypassActive: boolean
 ) {
-  const body = JSON.stringify({
-    isolated_towers: isolatedTowers,
-    reverse_feed_active: reverseFeedActive,
-    bypass_active: bypassActive,
-    actor: 'ui',
-  });
-  const headers = { 'Content-Type': 'application/json' };
-  fetch(`${API_BASE}/api/v1/hardware/sync`, { method: 'POST', headers, body }).catch(() => {});
-  fetch(`${TOLLFREE_BASE}/api/towers/sync`, { method: 'POST', headers, body }).catch(() => {});
+  fetch(`${TOLLFREE_BASE}/api/towers/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      isolated_towers: isolatedTowers,
+      reverse_feed_active: reverseFeedActive,
+      bypass_active: bypassActive,
+      actor: 'ui',
+    }),
+  }).catch(() => {});
 }
 
 interface GridState {
@@ -122,8 +123,6 @@ interface GridState {
   sendHardwareRestoreCommand: (towerId: 'T1' | 'T2' | 'T3' | 'T4' | 'T5') => Promise<void>;
   sendHardwareSetAllCommand: (targetState: 'ON' | 'OFF') => Promise<void>;
   fetchHardwareStatus: () => Promise<void>;
-  syncRemoteGridState: () => Promise<void>;
-  lastRemoteSyncRevision: number;
   handleWebSocketMessage: (type: string, data: any) => void;
   isUsbConnected: boolean;
   connectUsbSerial: () => Promise<boolean>;
@@ -385,7 +384,6 @@ export const useGridStore = create<GridState>((set, get) => ({
   isolatedTowers: [] as ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[],
   isT3Isolated: false,
   isReverseFeedActive: false,
-  lastRemoteSyncRevision: 0,
 
   toggleReverseFeed: () => {
     const next = !get().isReverseFeedActive;
@@ -436,7 +434,6 @@ export const useGridStore = create<GridState>((set, get) => ({
 
     // Preserve the user's isolated towers — NEVER automatically isolate T3!
     const targetIsoList = [...isolatedTowers];
-    syncTollFreeState(targetIsoList, get().isReverseFeedActive, nextState === 'CLOSED');
 
     const connectivity = calculateConnectivity(switches, nextState, targetIsoList);
     const updatedNodes = get().nodes.map(n => ({
@@ -1036,15 +1033,6 @@ export const useGridStore = create<GridState>((set, get) => ({
   },
 
   sendHardwareTowerCommand: async (towerId, targetState) => {
-    const curIso = get().isolatedTowers || [];
-    const nextIso = targetState === 'OFF'
-      ? (curIso.includes(towerId) ? curIso : [...curIso, towerId])
-      : curIso.filter(t => t !== towerId);
-    if (nextIso.length !== curIso.length || nextIso.some((t, i) => t !== curIso[i])) {
-      get().applyIsolationLocally(nextIso);
-    }
-    syncTollFreeState(nextIso, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
-
     // 1. Direct Web Serial USB Command (Instant & Works Offline)
     if (get().isUsbConnected) {
       await get().sendSerialLine(`${towerId}:${targetState}`);
@@ -1133,13 +1121,6 @@ export const useGridStore = create<GridState>((set, get) => ({
   },
 
   sendHardwareIsolateCommand: async (towerId) => {
-    const curIso = get().isolatedTowers || [];
-    const nextIso = curIso.includes(towerId) ? curIso : [...curIso, towerId];
-    if (!curIso.includes(towerId)) {
-      get().applyIsolationLocally(nextIso);
-    }
-    syncTollFreeState(nextIso, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
-
     // 1. Direct Web Serial USB Command (Unambiguous explicit OFF)
     if (get().isUsbConnected) {
       await get().sendSerialLine(`${towerId}:OFF`);
@@ -1219,13 +1200,6 @@ export const useGridStore = create<GridState>((set, get) => ({
   },
 
   sendHardwareRestoreCommand: async (towerId) => {
-    const curIso = get().isolatedTowers || [];
-    const nextIso = curIso.filter(t => t !== towerId);
-    if (curIso.includes(towerId)) {
-      get().applyIsolationLocally(nextIso);
-    }
-    syncTollFreeState(nextIso, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
-
     // 1. Direct Web Serial USB Command (Unambiguous explicit ON)
     if (get().isUsbConnected) {
       await get().sendSerialLine(`${towerId}:ON`);
@@ -1304,9 +1278,6 @@ export const useGridStore = create<GridState>((set, get) => ({
   },
 
   sendHardwareSetAllCommand: async (targetState) => {
-    const nextIso: ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[] = targetState === 'OFF' ? ['T1', 'T2', 'T3', 'T4', 'T5'] : [];
-    syncTollFreeState(nextIso, get().isReverseFeedActive, get().bypassSwitchState === 'CLOSED');
-
     // 1. Direct Web Serial USB Command
     if (get().isUsbConnected) {
       await get().sendSerialLine(`ALL:${targetState}`);
@@ -1432,48 +1403,6 @@ export const useGridStore = create<GridState>((set, get) => ({
     }
   },
 
-  syncRemoteGridState: async () => {
-    try {
-      const res = await fetch(`${API_BASE}/api/v1/hardware/status`);
-      if (!res.ok) return;
-      const data = await res.json();
-      const rev = Number(data.sync_revision || 0);
-      const prevRev = get().lastRemoteSyncRevision;
-      if (rev <= prevRev) return;
-
-      set({ lastRemoteSyncRevision: rev });
-      const actor = String(data.last_updated_by || '');
-      if (actor === 'ivr' || actor === 'api' || (prevRev === 0 && rev > 0)) {
-        const nextIso = ((data.isolated_towers || []) as ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[]);
-        const currentIso = get().isolatedTowers || [];
-        const changed =
-          nextIso.length !== currentIso.length ||
-          nextIso.some((t) => !currentIso.includes(t));
-
-        if (changed) {
-          get().applyIsolationLocally(nextIso);
-          if (get().isUsbConnected) {
-            for (const tid of (['T1', 'T2', 'T3', 'T4', 'T5'] as const)) {
-              await get().sendSerialLine(`${tid}:${nextIso.includes(tid) ? 'OFF' : 'ON'}`);
-            }
-          }
-        }
-        if (typeof data.reverse_feed_active === 'boolean' && data.reverse_feed_active !== get().isReverseFeedActive) {
-          set({ isReverseFeedActive: data.reverse_feed_active });
-        }
-        if (typeof data.bypass_active === 'boolean') {
-          const desiredBypass: SwitchState = data.bypass_active ? 'CLOSED' : 'OPEN';
-          if (desiredBypass !== get().bypassSwitchState) {
-            set({ bypassSwitchState: desiredBypass });
-            get().recomputeConnectivity();
-          }
-        }
-      }
-    } catch {
-      // Ignore transient network errors
-    }
-  },
-
   handleWebSocketMessage: (type: string, data: any) => {
     if (type === 'tower_isolated') {
       const tid = data.tower_id as ('T1' | 'T2' | 'T3' | 'T4' | 'T5');
@@ -1481,9 +1410,6 @@ export const useGridStore = create<GridState>((set, get) => ({
         const cur = get().isolatedTowers || [];
         if (!cur.includes(tid)) {
           get().applyIsolationLocally([...cur, tid]);
-          if (get().isUsbConnected) {
-            get().sendSerialLine(`${tid}:OFF`);
-          }
         }
       }
     } else if (type === 'tower_restored') {
@@ -1492,31 +1418,17 @@ export const useGridStore = create<GridState>((set, get) => ({
         const cur = get().isolatedTowers || [];
         if (cur.includes(tid)) {
           get().applyIsolationLocally(cur.filter(t => t !== tid));
-          if (get().isUsbConnected) {
-            get().sendSerialLine(`${tid}:ON`);
-          }
         }
       }
     } else if (type === 'towers_synced') {
       const isoList = (data.isolated_towers || []) as ('T1' | 'T2' | 'T3' | 'T4' | 'T5')[];
       get().applyIsolationLocally(isoList);
-      if (get().isUsbConnected) {
-        for (const tid of (['T1', 'T2', 'T3', 'T4', 'T5'] as const)) {
-          get().sendSerialLine(`${tid}:${isoList.includes(tid) ? 'OFF' : 'ON'}`);
-        }
-      }
     } else if (type === 'batch_command') {
       const st = (data.state || (data.action === 'ALL_OFF' ? 'OFF' : 'ON')).toUpperCase();
       if (st === 'OFF' || st === 'ALL_OFF') {
         get().applyIsolationLocally(['T1', 'T2', 'T3', 'T4', 'T5']);
-        if (get().isUsbConnected) {
-          get().sendSerialLine('ALL:OFF');
-        }
       } else {
         get().applyIsolationLocally([]);
-        if (get().isUsbConnected) {
-          get().sendSerialLine('ALL:ON');
-        }
       }
     } else if (type === 'command_ack') {
       const { output_id, success, reported_state, output_states, latency_ms, error_reason } = data;
