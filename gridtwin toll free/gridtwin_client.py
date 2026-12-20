@@ -64,7 +64,16 @@ class GridTwinClient:
                 resp = await client.get(url)
                 if resp.status_code == 200:
                     self._mark_online()
-                    return resp.json()
+                    data = resp.json()
+                    if "reverse_feed_active" in data:
+                        _GRID_META["reverse_feed_active"] = bool(data["reverse_feed_active"])
+                    if "bypass_active" in data:
+                        _GRID_META["bypass_active"] = bool(data["bypass_active"])
+                    if "sync_revision" in data:
+                        _GRID_META["sync_revision"] = int(data["sync_revision"])
+                    if "last_updated_by" in data:
+                        _GRID_META["last_updated_by"] = str(data["last_updated_by"])
+                    return data
         except Exception as e:
             logger.debug(f"Hardware status API unavailable at {url}: {e}")
             self._mark_offline()
@@ -193,20 +202,33 @@ class GridTwinClient:
             "raw_state": "ISOLATED" if fb["is_isolated"] else "NORMAL",
         }
 
-    async def get_tower_status(self, tower_number: str) -> Dict[str, Any]:
-        """Get the live status of a specific tower (1 to 5)."""
-        hw = await self.fetch_hardware_status()
-        sim = await self.fetch_simulation_connectivity()
-        return self._evaluate_tower_state(tower_number, hw, sim)
-
     async def get_all_towers_status(self) -> Dict[str, Any]:
-        """Retrieve status for all 5 towers simultaneously with single batch fetch."""
+        """Retrieve status for all 5 towers simultaneously with propagation matching the 3D Twin."""
         hw = await self.fetch_hardware_status()
         sim = await self.fetch_simulation_connectivity()
-        results = {}
+        results: Dict[str, Any] = {}
+        main_reach = True
+        bypass_active = bool(_GRID_META.get("bypass_active", False))
         for num in ["1", "2", "3", "4", "5"]:
-            results[num] = self._evaluate_tower_state(num, hw, sim)
+            t_state = self._evaluate_tower_state(num, hw, sim)
+            is_iso = bool(t_state.get("is_isolated", False))
+            main_reach = main_reach and (not is_iso)
+            is_energized = (not is_iso) and (main_reach or bypass_active)
+            t_state["current_passing"] = is_energized
+            t_state["downstream_outage"] = (not is_iso) and (not is_energized)
+            t_state["via_bypass"] = (not is_iso) and (not main_reach) and bypass_active
+            if not is_energized:
+                t_state["current_ma"] = 0.0
+                t_state["voltage_v"] = 0.0
+            results[num] = t_state
         return results
+
+    async def get_tower_status(self, tower_number: str) -> Dict[str, Any]:
+        """Get the live status of a specific tower (1 to 5) including upstream isolation propagation."""
+        all_towers = await self.get_all_towers_status()
+        if str(tower_number) not in all_towers:
+            raise ValueError(f"Invalid tower number {tower_number}. Must be 1 to 5.")
+        return all_towers[str(tower_number)]
 
     async def isolate_tower(self, tower_id: str, actor: str = "api") -> Dict[str, Any]:
         """Dispatch isolation command to GridTwin backend and update state."""
@@ -223,7 +245,7 @@ class GridTwinClient:
         _GRID_META["sync_revision"] += 1
         _GRID_META["last_updated_by"] = actor
 
-        url = f"{self.base_url}/api/v1/hardware/isolate/{tid}"
+        url = f"{self.base_url}/api/v1/hardware/isolate/{tid}?actor={actor}"
         try:
             async with httpx.AsyncClient(timeout=self._http_timeout) as client:
                 resp = await client.post(url)
@@ -248,7 +270,7 @@ class GridTwinClient:
         _GRID_META["sync_revision"] += 1
         _GRID_META["last_updated_by"] = actor
 
-        url = f"{self.base_url}/api/v1/hardware/restore/{tid}"
+        url = f"{self.base_url}/api/v1/hardware/restore/{tid}?actor={actor}"
         try:
             async with httpx.AsyncClient(timeout=self._http_timeout) as client:
                 resp = await client.post(url)

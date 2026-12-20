@@ -54,6 +54,13 @@ const DEFAULT_REGISTERED_CALLERS: RegisteredCaller[] = [
     registeredAt: '2026-11-20 08:00:00'
   },
   {
+    phoneNumber: '+918610086002',
+    displayName: 'Madhu (Primary Mobile)',
+    role: 'GRID_ADMIN',
+    status: 'ACTIVE',
+    registeredAt: '2026-12-20 10:58:00'
+  },
+  {
     phoneNumber: '+919876543210',
     displayName: 'Madhu (Chief Grid Controller)',
     role: 'GRID_ADMIN',

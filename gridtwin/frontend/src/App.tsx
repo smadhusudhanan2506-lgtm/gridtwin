@@ -16,7 +16,7 @@ import { TowerDetailsPanel } from './components/dashboard/TowerDetailsPanel';
 import { TollFreePanel } from './components/dashboard/TollFreePanel';
 
 export function App() {
-  const { activeTab, syncWithBackendData, fetchHardwareStatus, handleWebSocketMessage } = useGridStore();
+  const { activeTab, syncWithBackendData, fetchHardwareStatus, syncRemoteGridState, handleWebSocketMessage } = useGridStore();
   const [lastUpdatedTime, setLastUpdatedTime] = useState(new Date().toLocaleTimeString('en-US', { hour12: true }));
 
   // Polling & Live WebSocket effect for bidirectional hardware communication
@@ -39,6 +39,7 @@ export function App() {
     const checkBackend = async () => {
       try {
         await fetchHardwareStatus();
+        await syncRemoteGridState();
         const res = await fetch(`${BACKEND_URL}/api/dashboard/summary`);
         if (res.ok && isSubscribed) {
           const data = await res.json();
@@ -106,7 +107,7 @@ export function App() {
       if (wsReconnectTimeout) clearTimeout(wsReconnectTimeout);
       if (ws) ws.close();
     };
-  }, [fetchHardwareStatus, handleWebSocketMessage, syncWithBackendData]);
+  }, [fetchHardwareStatus, syncRemoteGridState, handleWebSocketMessage, syncWithBackendData]);
 
   return (
     <div className="h-screen bg-[#040a1b] text-slate-100 flex flex-col font-sans select-none overflow-hidden relative">
