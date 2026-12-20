@@ -177,23 +177,31 @@ def build_say_tag(text: str, lang: str = "en") -> str:
 
 def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> str:
     tower_num = tower_data.get("tower_number", "1")
-    is_isolated = tower_data.get("is_isolated", False)
-    current_passing = tower_data.get("current_passing", False)
+    is_isolated = bool(tower_data.get("is_isolated", False))
+    current_passing = bool(tower_data.get("current_passing", False))
+    downstream_outage = bool(tower_data.get("downstream_outage", False))
+    via_bypass = bool(tower_data.get("via_bypass", False))
     current_ma = float(tower_data.get("current_ma", 0.0))
     voltage_v = float(tower_data.get("voltage_v", 5.0))
     reverse_feed = bool(tower_data.get("reverse_feed_active", False))
 
     if lang == "ta":
-        if is_isolated or not current_passing:
+        if is_isolated:
             return (
                 f"எச்சரிக்கை அறிக்கை: கோபுரம் {tower_num} தற்போது தனிமைப்படுத்தப்பட்டுள்ளது. "
                 f"இந்த கோபுரத்திற்கான மின் இணைப்பு துண்டிக்கப்பட்டுள்ளது. "
                 f"தற்போது இதில் மின்சாரம் பாயவில்லை."
             )
+        if downstream_outage or not current_passing:
+            return (
+                f"அறிக்கை: கோபுரம் {tower_num} தனிமைப்படுத்தப்படவில்லை, ஆனால் முந்தைய கோபுரம் தனிமைப்படுத்தப்பட்டுள்ளதால் "
+                f"மற்றும் பைபாஸ் பாதை இயக்கப்படாததால் மின்சாரம் துண்டிக்கப்பட்டுள்ளது. மின்னோட்டம் பூஜ்ஜியம் மில்லி ஆம்பியர்."
+            )
+        route_note = " மாற்று பைபாஸ் பாதை வழியாக மின்சாரம் சீராக பாய்கிறது." if via_bypass else " மின் இணைப்பு சீராக இயங்குகிறது மற்றும் மின்சாரம் பாய்கிறது."
         msg = (
             f"கோபுரம் {tower_num} நேரடி நிலை அறிக்கை: "
-            f"கோபுரம் {tower_num} தனிமைப்படுத்தப்படவில்லை. "
-            f"மின் இணைப்பு சீராக இயங்குகிறது மற்றும் மின்சாரம் பாய்கிறது. "
+            f"கோபுரம் {tower_num} தனிமைப்படுத்தப்படவில்லை."
+            f"{route_note} "
             f"மின்னோட்டம் {current_ma:.1f} மில்லி ஆம்பியர், மின் அழுத்தம் {voltage_v:.1f} வோல்ட்."
         )
         if reverse_feed:
@@ -201,28 +209,40 @@ def build_tower_status_message(tower_data: Dict[str, Any], lang: str = "en") -> 
         return msg
 
     if lang == "hi":
-        if is_isolated or not current_passing:
+        if is_isolated:
             return (
                 f"चेतावनी रिपोर्ट: टावर {tower_num} वर्तमान में आइसोलेटेड यानी अलग कर दिया गया है। "
                 f"विद्युत आपूर्ति काट दी गई है और कोई करंट प्रवाहित नहीं हो रहा है।"
             )
+        if downstream_outage or not current_passing:
+            return (
+                f"रिपोर्ट: टावर {tower_num} स्वयं आइसोलेटेड नहीं है, लेकिन पिछले टावर के आइसोलेट होने "
+                f"और बायपास बंद होने के कारण विद्युत आपूर्ति कटी हुई है। करंट शून्य मिलीएम्पीयर है।"
+            )
+        route_note = " वैकल्पिक बायपास मार्ग से करंट प्रवाहित हो रहा है।" if via_bypass else " टावर सक्रिय है और इसमें करंट सामान्य रूप से पास हो रहा है।"
         msg = (
             f"टावर {tower_num} की लाइव स्थिति रिपोर्ट: "
-            f"टावर {tower_num} आइसोलेटेड नहीं है। "
-            f"टावर सक्रिय है और इसमें करंट {current_ma:.1f} मिलीएम्पीयर, वोल्टेज {voltage_v:.1f} वोल्ट है।"
+            f"टावर {tower_num} आइसोलेटेड नहीं है।"
+            f"{route_note} करंट {current_ma:.1f} मिलीएम्पीयर, वोल्टेज {voltage_v:.1f} वोल्ट है।"
         )
         if reverse_feed:
             msg += " चेतावनी: लाइन में रिवर्स फीड करंट का पता चला है।"
         return msg
 
-    if is_isolated or not current_passing:
+    if is_isolated:
         return (
             f"Status Alert for Tower {tower_num}: Tower {tower_num} is currently ISOLATED. "
             f"Power supply is cut off. There is NO current passing through this tower."
         )
+    if downstream_outage or not current_passing:
+        return (
+            f"Status Alert for Tower {tower_num}: Tower {tower_num} is NOT isolated, "
+            f"but power is cut off due to an upstream isolated tower while Bypass is OFF. Line current is 0.0 milliAmperes."
+        )
+    route_note = "Power is flowing via the Alternate Bypass Route." if via_bypass else "The tower is active and energized."
     msg = (
         f"Status Report for Tower {tower_num}: Tower {tower_num} is NOT isolated. "
-        f"The tower is active and energized. Operating current is {current_ma:.1f} milliAmperes at {voltage_v:.1f} Volts."
+        f"{route_note} Operating current is {current_ma:.1f} milliAmperes at {voltage_v:.1f} Volts."
     )
     if reverse_feed:
         msg += " Alert: Reverse feed backflow current is detected on the corridor."
@@ -305,28 +325,40 @@ async def verify_caller(raw_phone: str) -> Dict[str, Any]:
 async def get_all_towers_state() -> Dict[str, Any]:
     state = await fetch_backend_json("GET", "/api/v1/tollfree/state", timeout=3.0)
     outputs = (state or {}).get("output_states") or _LOCAL_OUTPUTS
+    isolated_list = set(str(x).upper() for x in ((state or {}).get("isolated_towers") or []))
     telemetry = (state or {}).get("telemetry") or {}
     meta = (state or {}).get("meta") or _LOCAL_META
+    bypass_active = bool(meta.get("bypass_active", False))
+    reverse_feed = bool(meta.get("reverse_feed_active", False))
     has_live = telemetry.get("sensor_status") == "OK" and float(telemetry.get("bus_voltage_v", 0.0)) > 0.05
     live_ma = float(telemetry.get("current_ma", 0.0))
     live_v = float(telemetry.get("bus_voltage_v", 0.0))
 
     results: Dict[str, Any] = {}
-    for num, tmeta in TOWERS.items():
+    main_reach = True
+    for num in ["1", "2", "3", "4", "5"]:
+        tmeta = TOWERS[num]
         tid = tmeta["id"]
-        is_iso = str(outputs.get(tid, "ON")).upper() in ("OFF", "ISOLATED")
-        cur_ma = 0.0 if is_iso else (live_ma if (has_live and live_ma > 0) else 145.2)
-        volt_v = 0.0 if is_iso else (live_v if has_live else 5.0)
+        is_iso = (tid in isolated_list) or (str(outputs.get(tid, "ON")).upper() in ("OFF", "ISOLATED"))
+        main_reach = main_reach and (not is_iso)
+        is_energized = (not is_iso) and (main_reach or bypass_active)
+        downstream_outage = (not is_iso) and (not is_energized)
+        via_bypass = (not is_iso) and (not main_reach) and bypass_active
+
+        cur_ma = 0.0 if not is_energized else (live_ma if (has_live and live_ma > 0) else 145.2)
+        volt_v = 0.0 if not is_energized else (live_v if has_live else 5.0)
         results[num] = {
             "tower_number": num,
             "tower_id": tid,
             "tower_name": tmeta["name"],
             "is_isolated": is_iso,
-            "current_passing": not is_iso,
+            "current_passing": is_energized,
+            "downstream_outage": downstream_outage,
+            "via_bypass": via_bypass,
             "current_ma": round(cur_ma, 1),
             "voltage_v": round(volt_v, 2),
-            "reverse_feed_active": bool(meta.get("reverse_feed_active", False)),
-            "bypass_active": bool(meta.get("bypass_active", False)),
+            "reverse_feed_active": reverse_feed,
+            "bypass_active": bypass_active,
             "sync_revision": int(meta.get("sync_revision", 0)),
             "last_updated_by": str(meta.get("last_updated_by", "system")),
             "source": "backend" if state else "fallback",
